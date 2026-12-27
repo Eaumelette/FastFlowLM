@@ -113,6 +113,7 @@ struct dory2_npu::Impl {
     bool use_npu_decode = false;
     bool use_npu_mvm = false;
     bool use_npu_q4k = false;
+    bool use_fused_mlp = false;
     bool use_npu_mvm8 = false;
     bool use_npu_pf_q4k = false;
     int prefill_q4k_min_L = 25;
@@ -123,6 +124,8 @@ struct dory2_npu::Impl {
     bool use_npu_gdp = false;
     bool use_npu_gdp_multi = false;
     int gdp_min_L = 32;
+    bool use_npu_attn = false;
+    int attn_npu_min_L = 128;
     int max_batch_slots = 8;
     bool use_npu_lmhead = false;
     bool do_probe = false;
@@ -152,6 +155,8 @@ struct dory2_npu::Impl {
     std::unique_ptr<npu_app> q4k_io_app;
     using Q4kKey = std::tuple<size_t, uint32_t, uint32_t>;  // (w_off, Dout, k_chunks)
     std::map<Q4kKey, std::unique_ptr<npu_app>> q4k_apps;
+    std::map<size_t, std::unique_ptr<npu_app>> q4k_mlp_up_apps;
+    std::map<size_t, std::unique_ptr<npu_app>> q4k_mlp_down_apps;
 
     // NPU resources (dory2_mvm8_q4k.xclbin = 16-ch M=8 batched Q4_K verify/prefill, zero RTP)
     npu_app_manager* mvm8_mgr = nullptr;
@@ -174,6 +179,16 @@ struct dory2_npu::Impl {
     std::map<GdpKey, flm_rt::run> gdp_runs;
     buffer<u8> gdp_in_bo;
     buffer<u8> gdp_out_bo;
+
+    // NPU resources (dory2_attn_pf.xclbin = DH=128 GQA 1:3 FlashAttention prefill)
+    npu_app_manager* attn_mgr = nullptr;
+    std::unique_ptr<npu_app> attn_io_app;
+    using AttnKey = std::tuple<uint32_t, uint32_t, uint32_t>;  // (L_begin, L_end, MAX_L_KV)
+    std::map<AttnKey, std::unique_ptr<npu_app>> attn_apps;
+    buffer<bf16> attn_q_bo;
+    buffer<bf16> attn_y_bo;
+    buffer<bf16> attn_kv_bo;
+    int attn_kv_cap = 0;
 
 #if !defined(FLM_USE_HRX)
     // Control-packet warm switches (aie2p-launchlib): ~0.1 ms switch inside 1 hw_context
@@ -198,6 +213,7 @@ struct dory2_npu::Impl {
     buffer<bf16> x_bo_mvm;    // dory2_mvm_mix X buffer (12288 bf16)
     buffer<bf16> y_bo_mvm;    // dory2_mvm_mix Y buffer (VOCAB bf16)
     buffer<bf16> x_bo_q4k;    // dory2_mvm_q4k X buffer (4 * 3104 bf16)
+    buffer<bf16> h_bo_mlp;    // fused MLP intermediate buffer (4 * 3104 bf16, static headers prefilled)
     buffer<bf16> y_bo_q4k;    // dory2_mvm_q4k Y buffer (max(VOCAB, 4*3072) bf16)
     buffer<u8>   x_bo_mvm8;   // dory2_mvm8_q4k X buffer (4 * 57216 B)
     buffer<bf16> y_bo_mvm8;   // dory2_mvm8_q4k Y buffer (8 * VOCAB bf16)
@@ -216,6 +232,10 @@ struct dory2_npu::Impl {
         flm_rt::run mvm_run[2];
         flm_rt::run q4k_run[2];
         flm_rt::run mvm8_run[2];
+        flm_rt::run mlp_up_run;
+        flm_rt::run mlp_down_run;
+        flm_rt::runlist mlp_rl;
+        bool has_mlp_rl = false;
         uint32_t q4k_kchunks[2] = {1, 1};
     };
     std::vector<LayerPack> layer_w;  // size N_LAYERS when npu_active
@@ -872,13 +892,17 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
         return res.first->second;
     }
 
-    void pack_q4k_m1_x(const float* x, int Din, int Dout) {
+    void pack_q4k_m1_x(const float* x, int Din, int Dout, int32_t flags = 0) {
         const int32_t rounds = Dout / 1024;
         const int k_chunks = Din / 3072;
         for (int kc = 0; kc < k_chunks; ++kc) {
             bf16* dst = x_bo_q4k.data() + (size_t)kc * dory2_q4k::Q4K_M1_X_BF16;
             std::memset(dst, 0, dory2_q4k::Q4K_HDR_BYTES);
-            std::memcpy(dst, &rounds, sizeof(int32_t));
+            int32_t* hdr = reinterpret_cast<int32_t*>(dst);
+            hdr[0] = rounds;
+            hdr[1] = flags;
+            hdr[2] = kc;
+            hdr[3] = k_chunks;
             dory2_mm::f32_to_bf16_fast(x + (size_t)kc * 3072,
                                         reinterpret_cast<uint16_t*>(dst + dory2_q4k::Q4K_HDR_BF16), 3072);
         }
@@ -1295,9 +1319,74 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
         }
         constexpr int rep = N_HEAD / N_HEAD_KV;
         static_assert(rep == 3, "attn_batch GQA group-shared kernel expects rep == 3");
+        s_att.resize((size_t)L * QDIM);
+
+        const bool try_npu_attn = allow_npu && use_npu_attn && L >= attn_npu_min_L &&
+                                  (start_pos % 128 == 0) && L <= 512;
+        if (try_npu_attn) {
+            const uint32_t L_pad = ((uint32_t)L + 127u) & ~127u;
+            const uint32_t L_end_pad = (uint32_t)start_pos + L_pad;
+            const uint32_t total_kv_rows = (uint32_t)(start_pos + L);
+            if ((int)L_end_pad > attn_kv_cap) {
+                const int new_cap = (int)(((L_end_pad + 1023u) / 1024u) * 1024u);
+                attn_kv_bo = attn_io_app->create_bo_buffer<bf16>((size_t)new_cap * 2048u);
+                attn_kv_cap = new_cap;
+            }
+            const size_t slab = (size_t)L_end_pad * 512u;
+            uint16_t* kv_dst = reinterpret_cast<uint16_t*>(attn_kv_bo.data());
+            uint16_t* k03 = kv_dst;
+            uint16_t* k47 = kv_dst + slab;
+            uint16_t* v03 = kv_dst + slab * 2u;
+            uint16_t* v47 = kv_dst + slab * 3u;
+            dory2_pool::parallel_for((int)total_kv_rows, [&](int u) {
+                const size_t src = (size_t)u * KDIM;
+                const size_t dst = (size_t)u * 512u;
+                std::memcpy(k03 + dst, ck16 + src, 512u * sizeof(uint16_t));
+                std::memcpy(k47 + dst, ck16 + src + 512u, 512u * sizeof(uint16_t));
+                std::memcpy(v03 + dst, cv16 + src, 512u * sizeof(uint16_t));
+                std::memcpy(v47 + dst, cv16 + src + 512u, 512u * sizeof(uint16_t));
+            }, total_kv_rows >= 128u);
+            if (L_end_pad > total_kv_rows) {
+                const size_t pad_bytes = (size_t)(L_end_pad - total_kv_rows) * 512u * sizeof(uint16_t);
+                const size_t pad_off = (size_t)total_kv_rows * 512u;
+                std::memset(k03 + pad_off, 0, pad_bytes);
+                std::memset(k47 + pad_off, 0, pad_bytes);
+                std::memset(v03 + pad_off, 0, pad_bytes);
+                std::memset(v47 + pad_off, 0, pad_bytes);
+            }
+            attn_kv_bo.sync_to_device_bytes((size_t)L_end_pad * 2048u * sizeof(bf16));
+
+            uint16_t* q_dst = reinterpret_cast<uint16_t*>(attn_q_bo.data());
+            dory2_pool::parallel_for(L, [&](int t) {
+                dory2_mm::f32_to_bf16_fast(s_qkv.data() + (size_t)t * QKV_DIM, q_dst + (size_t)t * QDIM, QDIM);
+            }, L >= 32);
+            if (L_pad > (uint32_t)L) {
+                std::memset(q_dst + (size_t)L * QDIM, 0, (size_t)(L_pad - (uint32_t)L) * QDIM * sizeof(uint16_t));
+            }
+            attn_q_bo.sync_to_device_bytes((size_t)L_pad * QDIM * sizeof(bf16));
+
+            const AttnKey akey{(uint32_t)start_pos, L_end_pad, L_end_pad};
+            auto ait = attn_apps.find(akey);
+            if (ait == attn_apps.end()) {
+                auto app = std::make_unique<npu_app>(attn_mgr->create_app());
+                dory2_q4k::gen_dory2_attn_pf_seq(app->seq(), (uint32_t)start_pos, L_end_pad, L_end_pad);
+                ait = attn_apps.emplace(akey, std::move(app)).first;
+            }
+            (*ait->second)(attn_y_bo, attn_q_bo, attn_kv_bo);
+            attn_y_bo.sync_from_device_bytes((size_t)L * QDIM * sizeof(bf16));
+            const uint16_t* y_src = reinterpret_cast<const uint16_t*>(attn_y_bo.data());
+            dory2_pool::parallel_for(L, [&](int t) {
+                dory2_mm::bf16_to_f32_fast(y_src + (size_t)t * QDIM, s_att.data() + (size_t)t * QDIM, QDIM);
+            }, L >= 32);
+            if (profile_level > 0) prof_attn_ms += ms_between(t0, std::chrono::steady_clock::now());
+            if (!dump_awq_path.empty()) accum_awq(awq_acc[i].sum1, awq_acc[i].n1, s_att.data(), L, QDIM);
+            if (use_awq && !awq_inv_slot1[i].empty()) scale_rows_inplace(s_att.data(), L, QDIM, awq_inv_slot1[i].data());
+            mm_layer(i, 1, s_att.data(), L, x, allow_npu);
+            return;
+        }
+
         const float sc = 1.f / std::sqrt((float)HEAD_DIM);
         const size_t stride = (size_t)(start_pos + L);
-        s_att.resize((size_t)L * QDIM);
         dory2_pool::parallel_for(N_HEAD_KV, [&](int hk) {
             const int h_base = hk * rep;
             std::vector<float> scores((size_t)rep * stride);
@@ -1498,14 +1587,19 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
             float* h2p = h1p + CD;
             const float* x3p = s_vkqz.data();
             float* cp = s_conv.data();
-            for (int c = 0; c < CD; ++c) {
-                const float x0 = h0p[c], x1 = h1p[c], x2 = h2p[c], x3 = x3p[c];
-                const float* cwc = cw + (size_t)c * 4;
-                cp[c] = siluf(x0 * cwc[0] + x1 * cwc[1] + x2 * cwc[2] + x3 * cwc[3]);
-                h0p[c] = x1;
-                h1p[c] = x2;
-                h2p[c] = x3;
-            }
+            const int chunks = (CD + 63) / 64;
+            dory2_pool::parallel_for(chunks, [&](int ch) {
+                const int c0 = ch * 64;
+                const int c1 = std::min(CD, c0 + 64);
+                for (int c = c0; c < c1; ++c) {
+                    const float x0 = h0p[c], x1 = h1p[c], x2 = h2p[c], x3 = x3p[c];
+                    const float* cwc = cw + (size_t)c * 4;
+                    cp[c] = siluf(x0 * cwc[0] + x1 * cwc[1] + x2 * cwc[2] + x3 * cwc[3]);
+                    h0p[c] = x1;
+                    h1p[c] = x2;
+                    h2p[c] = x3;
+                }
+            }, true);
         } else {
         dory2_pool::parallel_for(CD, [&](int c) {
             const float w0 = cw[(size_t)c * 4 + 0];
@@ -1589,50 +1683,49 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                     const __m512 q2 = _mm512_loadu_ps(qh + 32);
                     const __m512 q3 = _mm512_loadu_ps(qh + 48);
                     float* oh = s_out.data() + (size_t)t * VD + h * SV;
-                    for (int s = 0; s < M_HH; ++s) {
-                        const float* kh = s_kn.data() + ((size_t)t * M_HH + s) * KD + hk0 * SK;
-                        const float* vh = s_conv.data() + (size_t)t * CD + s * VD + h * SV;
-                        const float b = s_beta[((size_t)t * M_HH + s) * HV + h];
-                        const __m512 k0 = _mm512_loadu_ps(kh + 0);
-                        const __m512 k1 = _mm512_loadu_ps(kh + 16);
-                        const __m512 k2 = _mm512_loadu_ps(kh + 32);
-                        const __m512 k3 = _mm512_loadu_ps(kh + 48);
-                        const bool first_s = (s == 0);
-                        const bool last_s = (s == M_HH - 1);
-                        for (int j = 0; j < SV; ++j) {
-                            float* Sj = Sh + (size_t)j * SK;
-                            __m512 s0 = _mm512_loadu_ps(Sj + 0);
-                            __m512 s1 = _mm512_loadu_ps(Sj + 16);
-                            __m512 s2 = _mm512_loadu_ps(Sj + 32);
-                            __m512 s3 = _mm512_loadu_ps(Sj + 48);
-                            if (first_s) {
-                                s0 = _mm512_mul_ps(s0, vdec);
-                                s1 = _mm512_mul_ps(s1, vdec);
-                                s2 = _mm512_mul_ps(s2, vdec);
-                                s3 = _mm512_mul_ps(s3, vdec);
-                            }
-                            __m512 acc = _mm512_mul_ps(s0, k0);
-                            acc = _mm512_fmadd_ps(s1, k1, acc);
-                            acc = _mm512_fmadd_ps(s2, k2, acc);
-                            acc = _mm512_fmadd_ps(s3, k3, acc);
-                            const float d = _mm512_reduce_add_ps(acc);
-                            const __m512 dj = _mm512_set1_ps((vh[j] - d) * b);
-                            s0 = _mm512_fmadd_ps(k0, dj, s0);
-                            s1 = _mm512_fmadd_ps(k1, dj, s1);
-                            s2 = _mm512_fmadd_ps(k2, dj, s2);
-                            s3 = _mm512_fmadd_ps(k3, dj, s3);
-                            _mm512_storeu_ps(Sj + 0, s0);
-                            _mm512_storeu_ps(Sj + 16, s1);
-                            _mm512_storeu_ps(Sj + 32, s2);
-                            _mm512_storeu_ps(Sj + 48, s3);
-                            if (last_s) {
-                                __m512 qa = _mm512_mul_ps(s0, q0);
-                                qa = _mm512_fmadd_ps(s1, q1, qa);
-                                qa = _mm512_fmadd_ps(s2, q2, qa);
-                                qa = _mm512_fmadd_ps(s3, q3, qa);
-                                oh[j] = _mm512_reduce_add_ps(qa) * scale;
-                            }
-                        }
+                    const float* kh0 = s_kn.data() + ((size_t)t * M_HH + 0) * KD + hk0 * SK;
+                    const float* kh1 = s_kn.data() + ((size_t)t * M_HH + 1) * KD + hk0 * SK;
+                    const float* kh2 = s_kn.data() + ((size_t)t * M_HH + 2) * KD + hk0 * SK;
+                    const float* vh0 = s_conv.data() + (size_t)t * CD + 0 * VD + h * SV;
+                    const float* vh1 = s_conv.data() + (size_t)t * CD + 1 * VD + h * SV;
+                    const float* vh2 = s_conv.data() + (size_t)t * CD + 2 * VD + h * SV;
+                    const float b0 = s_beta[((size_t)t * M_HH + 0) * HV + h];
+                    const float b1 = s_beta[((size_t)t * M_HH + 1) * HV + h];
+                    const float b2 = s_beta[((size_t)t * M_HH + 2) * HV + h];
+                    const __m512 k0_0 = _mm512_loadu_ps(kh0 + 0),  k0_1 = _mm512_loadu_ps(kh0 + 16), k0_2 = _mm512_loadu_ps(kh0 + 32), k0_3 = _mm512_loadu_ps(kh0 + 48);
+                    const __m512 k1_0 = _mm512_loadu_ps(kh1 + 0),  k1_1 = _mm512_loadu_ps(kh1 + 16), k1_2 = _mm512_loadu_ps(kh1 + 32), k1_3 = _mm512_loadu_ps(kh1 + 48);
+                    const __m512 k2_0 = _mm512_loadu_ps(kh2 + 0),  k2_1 = _mm512_loadu_ps(kh2 + 16), k2_2 = _mm512_loadu_ps(kh2 + 32), k2_3 = _mm512_loadu_ps(kh2 + 48);
+                    for (int j = 0; j < SV; ++j) {
+                        float* Sj = Sh + (size_t)j * SK;
+                        __m512 s0 = _mm512_mul_ps(_mm512_loadu_ps(Sj + 0),  vdec);
+                        __m512 s1 = _mm512_mul_ps(_mm512_loadu_ps(Sj + 16), vdec);
+                        __m512 s2 = _mm512_mul_ps(_mm512_loadu_ps(Sj + 32), vdec);
+                        __m512 s3 = _mm512_mul_ps(_mm512_loadu_ps(Sj + 48), vdec);
+                        // Householder step s = 0
+                        __m512 a0 = _mm512_mul_ps(s0, k0_0);
+                        a0 = _mm512_fmadd_ps(s1, k0_1, a0); a0 = _mm512_fmadd_ps(s2, k0_2, a0); a0 = _mm512_fmadd_ps(s3, k0_3, a0);
+                        const __m512 d0 = _mm512_set1_ps((vh0[j] - _mm512_reduce_add_ps(a0)) * b0);
+                        s0 = _mm512_fmadd_ps(k0_0, d0, s0); s1 = _mm512_fmadd_ps(k0_1, d0, s1);
+                        s2 = _mm512_fmadd_ps(k0_2, d0, s2); s3 = _mm512_fmadd_ps(k0_3, d0, s3);
+                        // Householder step s = 1
+                        __m512 a1 = _mm512_mul_ps(s0, k1_0);
+                        a1 = _mm512_fmadd_ps(s1, k1_1, a1); a1 = _mm512_fmadd_ps(s2, k1_2, a1); a1 = _mm512_fmadd_ps(s3, k1_3, a1);
+                        const __m512 d1 = _mm512_set1_ps((vh1[j] - _mm512_reduce_add_ps(a1)) * b1);
+                        s0 = _mm512_fmadd_ps(k1_0, d1, s0); s1 = _mm512_fmadd_ps(k1_1, d1, s1);
+                        s2 = _mm512_fmadd_ps(k1_2, d1, s2); s3 = _mm512_fmadd_ps(k1_3, d1, s3);
+                        // Householder step s = 2
+                        __m512 a2 = _mm512_mul_ps(s0, k2_0);
+                        a2 = _mm512_fmadd_ps(s1, k2_1, a2); a2 = _mm512_fmadd_ps(s2, k2_2, a2); a2 = _mm512_fmadd_ps(s3, k2_3, a2);
+                        const __m512 d2 = _mm512_set1_ps((vh2[j] - _mm512_reduce_add_ps(a2)) * b2);
+                        s0 = _mm512_fmadd_ps(k2_0, d2, s0); s1 = _mm512_fmadd_ps(k2_1, d2, s1);
+                        s2 = _mm512_fmadd_ps(k2_2, d2, s2); s3 = _mm512_fmadd_ps(k2_3, d2, s3);
+                        _mm512_storeu_ps(Sj + 0,  s0);
+                        _mm512_storeu_ps(Sj + 16, s1);
+                        _mm512_storeu_ps(Sj + 32, s2);
+                        _mm512_storeu_ps(Sj + 48, s3);
+                        __m512 qa = _mm512_mul_ps(s0, q0);
+                        qa = _mm512_fmadd_ps(s1, q1, qa); qa = _mm512_fmadd_ps(s2, q2, qa); qa = _mm512_fmadd_ps(s3, q3, qa);
+                        oh[j] = _mm512_reduce_add_ps(qa) * scale;
                     }
 #else
                     for (int z2 = 0; z2 < SV * SK; ++z2) Sh[z2] *= dec;
@@ -1704,6 +1797,25 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
     }
 
     void mlp_batch(int i, std::vector<float>& x, int L, bool allow_npu) {
+        if (L == 1 && allow_npu && use_npu_q4k && use_fused_mlp && dump_awq_path.empty()) {
+            LayerPack& lp = layer_w[i];
+            auto t0 = std::chrono::steady_clock::now();
+            pack_q4k_m1_x(x.data(), H, FF, dory2_q4k::Q4K_FLAG_RELU2);
+            auto t1 = std::chrono::steady_clock::now();
+            if (profile_level > 0) prof_mm_pack_ms += ms_between(t0, t1);
+            if (lp.has_mlp_rl) {
+                lp.mlp_rl.execute();
+                flm::npu::wait_for_completion(lp.mlp_rl, "dory2_fused_mlp");
+            } else {
+                lp.mlp_up_run.start();
+                flm::npu::wait_for_completion(lp.mlp_up_run, "dory2_mlp_up");
+                lp.mlp_down_run.start();
+                flm::npu::wait_for_completion(lp.mlp_down_run, "dory2_mlp_down");
+            }
+            unpack_q4k_m1_y(x.data(), H, 1);
+            if (profile_level > 0) prof_mm_npu_ms += ms_between(t1, std::chrono::steady_clock::now());
+            return;
+        }
         mm_layer(i, 0, x.data(), L, s_up, allow_npu);
         auto t0 = std::chrono::steady_clock::now();
         const int total = L * FF;
@@ -2700,6 +2812,125 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 probe_gdp("gdp.pf64.pf",  1, 64, GDP_CTX_PF);
                 probe_gdp("gdp.bat4.mvm8", 4, 1, GDP_CTX_MVM8);
             }
+            // 3b) Fused MLP (layer 1: up + ReLU^2 + down k4 in one runlist, L=1)
+            if (use_npu_q4k && use_fused_mlp) {
+                const int mi = 1;
+                LayerPack& lp = layer_w[mi];
+                std::vector<float> xm(H), ref_up(FF), ref_out(H), got(H);
+                for (int j = 0; j < H; ++j) xm[j] = std::sin(0.002f * (j + 1)) * 0.1f;
+                auto tc0 = std::chrono::steady_clock::now();
+                dory2_q4k::linear_q4k_from_blocks(lp.bo.data(), xm.data(), 1, H, ref_up.data(), FF);
+                for (int j = 0; j < FF; ++j) {
+                    const float v = ref_up[j];
+                    const float r = v > 0.f ? v * v : 0.f;
+                    ref_up[j] = (!awq_inv_slot1[mi].empty()) ? r * awq_inv_slot1[mi][j] : r;
+                }
+                dory2_q4k::linear_q4k_from_blocks(lp.bo.data() + lp.off_second, ref_up.data(), 1, FF, ref_out.data(), H);
+                const double cpu_ms = ms_between(tc0, std::chrono::steady_clock::now());
+                got = xm;
+                mlp_batch(mi, got, 1, true);
+                got = xm;
+                auto tn0 = std::chrono::steady_clock::now();
+                mlp_batch(mi, got, 1, true);
+                const double npu_ms = ms_between(tn0, std::chrono::steady_clock::now());
+                double dot = 0.0, na = 0.0, nb = 0.0, mx = 0.0;
+                int bad = 0;
+                for (int j = 0; j < H; ++j) {
+                    const float g = got[j], rr = ref_out[j];
+                    if (!(g == g) || !std::isfinite(g)) { ++bad; continue; }
+                    dot += (double)g * rr; na += (double)g * g; nb += (double)rr * rr;
+                    mx = std::max(mx, (double)std::fabs(g - rr));
+                }
+                const double cos_sim = dot / std::sqrt(na * nb + 1e-30);
+                std::fprintf(stderr, "[dory2-npu] probe fused_mlp L1 (runlist=%d): cos=%.6f maxabs=%.5f nonfinite=%d got0=%.5f ref0=%.5f npu=%.2fms cpu=%.2fms\n",
+                             (int)lp.has_mlp_rl, cos_sim, mx, bad, got[0], ref_out[0], npu_ms, cpu_ms);
+            }
+            // 3c) NPU FlashAttention prefill (dory2_attn_pf.xclbin, L=512 vs CPU attn_batch)
+            if (use_npu_attn) {
+                const int Ltest = 512;
+                constexpr int QDIM = N_HEAD * HEAD_DIM;
+                constexpr int KDIM = N_HEAD_KV * HEAD_DIM;
+                std::vector<float> qf((size_t)Ltest * QDIM);
+                std::vector<uint16_t> k16((size_t)Ltest * KDIM), v16((size_t)Ltest * KDIM);
+                for (int t = 0; t < Ltest; ++t) {
+                    for (int j = 0; j < QDIM; ++j) qf[(size_t)t * QDIM + j] = std::sin(0.013f * (j + 1) + 0.07f * t) * 0.5f;
+                    for (int j = 0; j < KDIM; ++j) {
+                        k16[(size_t)t * KDIM + j] = dory2_mm::f32_to_bf16_rne(std::cos(0.011f * (j + 1) + 0.05f * t) * 0.5f);
+                        v16[(size_t)t * KDIM + j] = dory2_mm::f32_to_bf16_rne(std::sin(0.017f * (j + 1) + 0.09f * t) * 0.5f);
+                    }
+                }
+                // CPU ref
+                std::vector<float> ref((size_t)Ltest * QDIM), got((size_t)Ltest * QDIM);
+                const float sc = 1.f / std::sqrt((float)HEAD_DIM);
+                auto tc0 = std::chrono::steady_clock::now();
+                dory2_pool::parallel_for(N_HEAD, [&](int h) {
+                    const int hk = h / 3;
+                    std::vector<float> scores(Ltest);
+                    for (int t = 0; t < Ltest; ++t) {
+                        const float* qh = qf.data() + (size_t)t * QDIM + h * HEAD_DIM;
+                        float mx = -1e30f;
+                        for (int u = 0; u <= t; ++u) {
+                            const uint16_t* ku = k16.data() + (size_t)u * KDIM + hk * HEAD_DIM;
+                            float d = 0.f;
+                            for (int z = 0; z < HEAD_DIM; ++z) d += qh[z] * bf16f(ku[z]);
+                            d *= sc; scores[u] = d; if (d > mx) mx = d;
+                        }
+                        float sum = 0.f;
+                        for (int u = 0; u <= t; ++u) { scores[u] = std::exp(scores[u] - mx); sum += scores[u]; }
+                        float* oh = ref.data() + (size_t)t * QDIM + h * HEAD_DIM;
+                        std::memset(oh, 0, HEAD_DIM * sizeof(float));
+                        const float inv = 1.f / sum;
+                        for (int u = 0; u <= t; ++u) {
+                            const uint16_t* vu = v16.data() + (size_t)u * KDIM + hk * HEAD_DIM;
+                            const float w = scores[u] * inv;
+                            for (int z = 0; z < HEAD_DIM; ++z) oh[z] += w * bf16f(vu[z]);
+                        }
+                    }
+                });
+                const double cpu_ms = ms_between(tc0, std::chrono::steady_clock::now());
+                // NPU
+                if (Ltest > attn_kv_cap) {
+                    attn_kv_bo = attn_io_app->create_bo_buffer<bf16>(1024u * 2048u);
+                    attn_kv_cap = 1024;
+                }
+                const AttnKey akey{0u, (uint32_t)Ltest, (uint32_t)Ltest};
+                auto ait = attn_apps.find(akey);
+                if (ait == attn_apps.end()) {
+                    auto app = std::make_unique<npu_app>(attn_mgr->create_app());
+                    dory2_q4k::gen_dory2_attn_pf_seq(app->seq(), 0u, (uint32_t)Ltest, (uint32_t)Ltest);
+                    ait = attn_apps.emplace(akey, std::move(app)).first;
+                }
+                auto run_once = [&]() {
+                    const size_t slab = (size_t)Ltest * 512u;
+                    uint16_t* kv_dst = reinterpret_cast<uint16_t*>(attn_kv_bo.data());
+                    for (int u = 0; u < Ltest; ++u) {
+                        std::memcpy(kv_dst + u * 512, k16.data() + u * KDIM, 512 * sizeof(uint16_t));
+                        std::memcpy(kv_dst + slab + u * 512, k16.data() + u * KDIM + 512, 512 * sizeof(uint16_t));
+                        std::memcpy(kv_dst + slab * 2 + u * 512, v16.data() + u * KDIM, 512 * sizeof(uint16_t));
+                        std::memcpy(kv_dst + slab * 3 + u * 512, v16.data() + u * KDIM + 512, 512 * sizeof(uint16_t));
+                    }
+                    attn_kv_bo.sync_to_device_bytes((size_t)Ltest * 2048u * sizeof(bf16));
+                    dory2_mm::f32_to_bf16_fast(qf.data(), reinterpret_cast<uint16_t*>(attn_q_bo.data()), Ltest * QDIM);
+                    attn_q_bo.sync_to_device_bytes((size_t)Ltest * QDIM * sizeof(bf16));
+                    (*ait->second)(attn_y_bo, attn_q_bo, attn_kv_bo);
+                    attn_y_bo.sync_from_device_bytes((size_t)Ltest * QDIM * sizeof(bf16));
+                    dory2_mm::bf16_to_f32_fast(reinterpret_cast<const uint16_t*>(attn_y_bo.data()), got.data(), Ltest * QDIM);
+                };
+                run_once();
+                auto tn0 = std::chrono::steady_clock::now();
+                run_once();
+                const double npu_ms = ms_between(tn0, std::chrono::steady_clock::now());
+                double dot = 0.0, na = 0.0, nb = 0.0, mx = 0.0;
+                int bad = 0;
+                for (size_t j = 0; j < ref.size(); ++j) {
+                    const float g = got[j], rr = ref[j];
+                    if (!(g == g) || !std::isfinite(g)) { ++bad; continue; }
+                    dot += (double)g * rr; na += (double)g * g; nb += (double)rr * rr;
+                    mx = std::max(mx, (double)std::fabs(g - rr));
+                }
+                std::fprintf(stderr, "[dory2-npu] probe attn_pf (L=%d): cos=%.6f maxabs=%.5f nonfinite=%d npu=%.2fms cpu=%.2fms\n",
+                             Ltest, dot / std::sqrt(na * nb + 1e-30), mx, bad, npu_ms, cpu_ms);
+            }
             // 4) lm_head (Din=3072, Dout=131072), L=1 (and L=8 if mvm8)
             {
                 const int Lb = use_npu_mvm8 ? 8 : 1;
@@ -2749,6 +2980,10 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
         spec_cycles = spec_accepted_total = spec_drafted_total = spec_ngram_hits = spec_k1_hits = 0;
         // Keep small KV buffers (<= 8192) allocated across requests; release huge slots to OS.
         trim_kv_if_huge(kv);
+        if (attn_kv_cap > 8192) {
+            attn_kv_bo = buffer<bf16>();
+            attn_kv_cap = 0;
+        }
         for (auto& p : gst) {
             for (auto& s : p.second) {
                 std::fill(s->S.begin(), s->S.end(), 0.f);
@@ -2787,7 +3022,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
     }
 
     void pack_q4k_concat(Q4NX& q4nx, const std::vector<std::string>& names, const std::vector<int>& rows_list,
-                         int total_rows, int cols, u8* dst, const float* col_scales) {
+                         int total_rows, int cols, u8* dst, const float* col_scales, const float* row_scales = nullptr) {
         size_t total_q8 = 0;
         for (int r : rows_list) total_q8 += (size_t)(r / 32) * (size_t)(cols / 256) * dory2_mm::MIX_Q80_BLOCK_BYTES;
         std::vector<u8> combined(total_q8);
@@ -2801,7 +3036,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
             std::memcpy(combined.data() + off, tmp.data(), expected);
             off += expected;
         }
-        dory2_q4k::requant_q80_to_q4k_blocks(dst, combined.data(), total_rows, cols, col_scales);
+        dory2_q4k::requant_q80_to_q4k_blocks(dst, combined.data(), total_rows, cols, col_scales, row_scales);
     }
 
     void load_weights(Q4NX& q4nx) {
@@ -2854,6 +3089,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
             std::error_code ec;
             if (quant_mode == "q4k" && std::filesystem::is_regular_file(q4k_path, ec)) {
                 use_npu_q4k = use_npu_mm;
+                use_fused_mlp = use_npu_q4k && dump_awq_path.empty() && env_flag("DORY2_FUSED_MLP", true);
                 use_npu_mvm8 = use_npu_q4k && std::filesystem::is_regular_file(mvm8_path, ec) && env_flag("DORY2_NPU_MVM8", true);
                 if (dump_awq_path.empty() && env_flag("DORY2_AWQ", true)) {
                     const std::string awq_path = resolve_awq_path();
@@ -2869,6 +3105,16 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 if (!q4k_mgr) throw std::runtime_error("dory2_npu: failed to register " + q4k_path);
                 q4k_io_app = std::make_unique<npu_app>(q4k_mgr->create_app());
                 x_bo_q4k = q4k_io_app->create_bo_buffer<bf16>((size_t)4 * dory2_q4k::Q4K_M1_X_BF16);
+                h_bo_mlp = q4k_io_app->create_bo_buffer<bf16>((size_t)4 * dory2_q4k::Q4K_M1_X_BF16);
+                std::memset(h_bo_mlp.data(), 0, h_bo_mlp.size() * sizeof(bf16));
+                for (int kc = 0; kc < 4; ++kc) {
+                    int32_t* hdr = reinterpret_cast<int32_t*>(h_bo_mlp.data() + (size_t)kc * dory2_q4k::Q4K_M1_X_BF16);
+                    hdr[0] = H / 1024;  // 3 rounds
+                    hdr[1] = dory2_q4k::Q4K_FLAG_ACCUM_K4;
+                    hdr[2] = kc;
+                    hdr[3] = 4;
+                }
+                h_bo_mlp.sync_to_device();
                 y_bo_q4k = q4k_io_app->create_bo_buffer<bf16>((size_t)VOCAB);
                 bo_creator = q4k_io_app.get();
                 if (use_npu_mvm8) {
@@ -2947,6 +3193,20 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 if (prefill_loops > 0 && prefill_loops < K) {
                     std::fprintf(stderr, "[dory2-npu] fast prefill DORY2_PREFILL_LOOPS=%d (tail=%d min_L=%d -> K=%d)\n",
                                  prefill_loops, prefill_loops_tail, prefill_loops_min_L, K);
+                }
+                const std::string attn_path = utils::path_join(dir, "dory2_attn_pf.xclbin");
+                attn_npu_min_L = std::max(128, env_int("DORY2_NPU_ATTN_MIN_L", 128));
+                if (std::filesystem::is_regular_file(attn_path, ec) && env_flag("DORY2_NPU_ATTN", true)) {
+                    std::fprintf(stderr, "[dory2-npu] registering %s (FlashAttention DH=128 GQA 1:3, min_L=%d)\n",
+                                 attn_path.c_str(), attn_npu_min_L);
+                    attn_mgr = npu->register_xclbin(attn_path);
+                    if (!attn_mgr) throw std::runtime_error("dory2_npu: failed to register " + attn_path);
+                    attn_io_app = std::make_unique<npu_app>(attn_mgr->create_app());
+                    attn_q_bo = attn_io_app->create_bo_buffer<bf16>((size_t)512 * N_HEAD * HEAD_DIM);
+                    attn_y_bo = attn_io_app->create_bo_buffer<bf16>((size_t)512 * N_HEAD * HEAD_DIM);
+                    attn_kv_bo = attn_io_app->create_bo_buffer<bf16>((size_t)2048 * 2048u);
+                    attn_kv_cap = 2048;
+                    use_npu_attn = true;
                 }
             } else {
                 if (quant_mode == "q4k") {
@@ -3067,12 +3327,38 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                     layer_w[i].din[0] = H;  layer_w[i].dout[0] = FF;
                     layer_w[i].din[1] = FF; layer_w[i].dout[1] = H;
                     u8* dst = layer_w[i].bo.data();
+                    std::vector<float> up_row_scales;
+                    if (use_fused_mlp && use_awq && awq_s1[i].size() == (size_t)FF) {
+                        up_row_scales.resize((size_t)FF);
+                        for (int r = 0; r < FF; ++r) up_row_scales[r] = 1.f / std::sqrt(std::max(awq_s1[i][r], 1e-12f));
+                    }
                     pack_q4k_concat(q4nx, {p + "ffn.up_proj.weight"}, {FF}, FF, H, dst,
-                                    use_awq ? awq_s0[i].data() : nullptr);
+                                    use_awq ? awq_s0[i].data() : nullptr,
+                                    up_row_scales.empty() ? nullptr : up_row_scales.data());
                     pack_q4k_concat(q4nx, {p + "ffn.down_proj.weight"}, {H}, H, FF, dst + b_up,
                                     use_awq ? awq_s1[i].data() : nullptr);
                     layer_w[i].bo.sync_to_device();
                     init_dec_runs_for_layer(i);
+                    if (use_fused_mlp) {
+                        auto& up_app_ptr = q4k_mlp_up_apps[0];
+                        if (!up_app_ptr) {
+                            up_app_ptr = std::make_unique<npu_app>(q4k_mgr->create_app());
+                            dory2_q4k::gen_dory2_mvm_q4k_mlp_up_seq(up_app_ptr->seq(), 0);
+                        }
+                        auto& dn_app_ptr = q4k_mlp_down_apps[b_up];
+                        if (!dn_app_ptr) {
+                            dn_app_ptr = std::make_unique<npu_app>(q4k_mgr->create_app());
+                            dory2_q4k::gen_dory2_mvm_q4k_k4_seq(dn_app_ptr->seq(), (uint32_t)H, b_up);
+                        }
+                        layer_w[i].mlp_up_run   = up_app_ptr->create_run(h_bo_mlp, x_bo_q4k, layer_w[i].bo);
+                        layer_w[i].mlp_down_run = dn_app_ptr->create_run(y_bo_q4k, h_bo_mlp, layer_w[i].bo);
+                        if (!npu->is_preemption_enabled()) {
+                            layer_w[i].mlp_rl = q4k_mgr->create_runlist();
+                            layer_w[i].mlp_rl.add(layer_w[i].mlp_up_run);
+                            layer_w[i].mlp_rl.add(layer_w[i].mlp_down_run);
+                            layer_w[i].has_mlp_rl = true;
+                        }
+                    }
                 } else if (npu_active) {
                     const size_t b_up = dory2_mm::unit_bytes_fmt(FF, H, fmt_mlp);
                     const size_t b_down = dory2_mm::unit_bytes_fmt(H, FF, fmt_mlp);
@@ -3267,7 +3553,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 }
                 Hw.a_proj = bfptr(p + "mixer.a_proj.weight");
                 Hw.b_proj = bfptr(p + "mixer.b_proj.weight");
-            } else if (use_awq && !awq_s1[i].empty()) {
+            } else if (use_awq && !awq_s1[i].empty() && !(use_fused_mlp && LAYER_PATTERN[i] == '-')) {
                 awq_inv_slot1[i].resize(awq_s1[i].size());
                 for (size_t c = 0; c < awq_s1[i].size(); ++c) awq_inv_slot1[i][c] = 1.f / awq_s1[i][c];
             }

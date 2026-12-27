@@ -31,6 +31,8 @@ static constexpr uint32_t Q4K_K_BLOCKS    = Q4K_DIN / Q4K_COLS;    // 12
 static constexpr uint32_t Q4K_HDR_BYTES   = 64;
 static constexpr uint32_t Q4K_HDR_BF16    = 32;
 static constexpr uint32_t Q4K_M1_X_BF16   = Q4K_HDR_BF16 + Q4K_DIN;  // 3104
+static constexpr int32_t  Q4K_FLAG_RELU2    = 1;
+static constexpr int32_t  Q4K_FLAG_ACCUM_K4 = 2;
 
 // M=8 batched kernel (LMH_D=3072, LMH_XSPLIT=1)
 static constexpr uint32_t Q4K_M8_XT       = (Q4K_DIN / 8) * 72;      // 27648 B
@@ -145,7 +147,8 @@ inline void pack_one_q4k_row(int r, const float* x, uint8_t* sc, uint8_t* mi, ui
 /// Re-quantize Q8_0 32x256 source blocks (row-block major) into zero-padding 4736 B Q4_K blocks
 /// ordered directly for 16-channel M=1/M=8 kernels: [chunk][slab][k=0..11][i=0..1].
 inline void requant_q80_to_q4k_blocks(u8* dst, const u8* q8_src, int rows, int cols,
-                                      const float* col_scales = nullptr) {
+                                      const float* col_scales = nullptr,
+                                      const float* row_scales = nullptr) {
     assert(rows % 1024 == 0 && cols % 3072 == 0);
     const int q8_bpr = cols / 256;
     const int k_chunks = cols / 3072;
@@ -171,10 +174,15 @@ inline void requant_q80_to_q4k_blocks(u8* dst, const u8* q8_src, int rows, int c
                 uint16_t* M = reinterpret_cast<uint16_t*>(dblk + 4672);
                 std::memset(qs, 0, 4096);
                 for (int r = 0; r < 32; ++r) {
+                    const float rs = row_scales ? row_scales[rb * 32 + r] : 1.f;
                     float x[256];
                     if (col_scales) {
                         for (int c = 0; c < 256; ++c) {
-                            x[c] = dory2_mm::bf16_to_f32_scalar(s8[(c / 32) * 32 + r]) * (float)q8[c * 32 + r] * col_scales[c_base + c];
+                            x[c] = dory2_mm::bf16_to_f32_scalar(s8[(c / 32) * 32 + r]) * (float)q8[c * 32 + r] * col_scales[c_base + c] * rs;
+                        }
+                    } else if (row_scales) {
+                        for (int c = 0; c < 256; ++c) {
+                            x[c] = dory2_mm::bf16_to_f32_scalar(s8[(c / 32) * 32 + r]) * (float)q8[c * 32 + r] * rs;
                         }
                     } else {
                         for (int c = 0; c < 256; ++c) {
@@ -357,6 +365,164 @@ inline void gen_dory2_mvm_q4k_seq(npu_sequence* seq, uint32_t Dout, uint32_t k_c
         }
     }
 
+    seq->cmds2seq();
+}
+
+/// Fused MLP up_proj sequence (Dout=12288, k_chunks=1): writes outputs directly into the
+/// 4 payload regions of h_bo_mlp, skipping the 4 static 64-byte headers (ready for down_proj k4).
+inline void gen_dory2_mvm_q4k_mlp_up_seq(npu_sequence* seq, size_t weight_offset) {
+    static constexpr int y_arg_id = 0;
+    static constexpr int x_arg_id = 1;
+    static constexpr int w_arg_id = 2;
+    static constexpr uint32_t M_PER_ROUND = 1024;
+    static constexpr uint32_t M_PER_COL = 128;
+    static constexpr int rounds = 12;
+    static constexpr int X_PKT_ID = 0;
+    static constexpr int W_PKT_ID = 1;
+    static constexpr int NO_PKT = -1;
+    static constexpr int LOOKAHEAD = 3;
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+
+    const size_t W_PER_STREAM = (size_t)2 * Q4K_K_BLOCKS * Q4K_BLOCK_BF16;
+    const size_t W_PER_COL = 2 * W_PER_STREAM;
+    const size_t W_PER_ROUND = 8 * W_PER_COL;
+    const size_t w_base = weight_offset / sizeof(bf16);
+
+    seq->clear_cmds();
+    seq->npu_dma_memcpy_nd(
+        sizeof(bf16), x_arg_id, MM2S, IT[0], npu_bd_id(bd_0), it_channel_0,
+        {0, 0, 0, 0},
+        {1, 1, 1, Q4K_M1_X_BF16},
+        {0, 0, 0, 1},
+        X_PKT_ID, 0, false, aggressive_cache
+    );
+    for (int r = 0; r < rounds; ++r) {
+        const int bd_offset = (r % (LOOKAHEAD + 1)) * 3;
+        const npu_bd_id bd_y  = npu_bd_id(bd_1 + bd_offset);
+        const npu_bd_id bd_wa = npu_bd_id(bd_2 + bd_offset);
+        const npu_bd_id bd_wb = npu_bd_id(bd_3 + bd_offset);
+        const uint32_t kc_dst = (uint32_t)(r / 3);
+        const uint32_t r_dst  = (uint32_t)(r % 3);
+        for (size_t col = 0; col < 8; ++col) {
+            const size_t w_col_off = w_base + (size_t)r * W_PER_ROUND + col * W_PER_COL;
+            const uint32_t y_off = kc_dst * Q4K_M1_X_BF16 + Q4K_HDR_BF16 + r_dst * M_PER_ROUND + (uint32_t)col * M_PER_COL;
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16), y_arg_id, S2MM, IT[col], bd_y, it_channel_0,
+                {0, 0, 0, y_off},
+                {1, 1, 1, M_PER_COL},
+                {0, 0, 0, 1},
+                NO_PKT, 0, true, aggressive_cache
+            );
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16), w_arg_id, MM2S, IT[col], bd_wa, it_channel_1,
+                {0, 0, 0, (uint32_t)w_col_off},
+                {1, 1, 1, (uint32_t)W_PER_STREAM},
+                {0, 0, 0, 1},
+                NO_PKT, 0, false, aggressive_cache
+            );
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16), w_arg_id, MM2S, IT[col], bd_wb, it_channel_0,
+                {0, 0, 0, (uint32_t)(w_col_off + W_PER_STREAM)},
+                {1, 1, 1, (uint32_t)W_PER_STREAM},
+                {0, 0, 0, 1},
+                col == 0 ? W_PKT_ID : NO_PKT, 0, false, aggressive_cache
+            );
+            if (r >= LOOKAHEAD) {
+                seq->npu_dma_wait(IT[col], S2MM, it_channel_0);
+            }
+        }
+    }
+    for (size_t col = 0; col < 8; ++col) {
+        for (int i = 0; i < LOOKAHEAD; ++i) {
+            seq->npu_dma_wait(IT[col], S2MM, it_channel_0);
+        }
+    }
+    seq->cmds2seq();
+}
+
+/// Fused MLP down_proj k_chunks=4 sequence (Dout=3072, rounds=3): accumulates 4 K-chunks
+/// in tile DM (FLAG_ACCUM_K4) and emits S2MM outputs only on kc == 3.
+inline void gen_dory2_mvm_q4k_k4_seq(npu_sequence* seq, uint32_t Dout, size_t weight_offset) {
+    static constexpr int y_arg_id = 0;
+    static constexpr int x_arg_id = 1;
+    static constexpr int w_arg_id = 2;
+    static constexpr uint32_t M_PER_ROUND = 1024;
+    static constexpr uint32_t M_PER_COL = 128;
+    static constexpr uint32_t k_chunks = 4;
+    static constexpr int X_PKT_ID = 0;
+    static constexpr int W_PKT_ID = 1;
+    static constexpr int NO_PKT = -1;
+    static constexpr int LOOKAHEAD = 3;
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+
+    assert(Dout == 3072);
+    const int rounds = (int)(Dout / M_PER_ROUND);  // 3
+    const size_t W_PER_STREAM = (size_t)2 * Q4K_K_BLOCKS * Q4K_BLOCK_BF16;
+    const size_t W_PER_COL = 2 * W_PER_STREAM;
+    const size_t W_PER_ROUND = 8 * W_PER_COL;
+    const size_t W_CHUNK = (size_t)rounds * W_PER_ROUND;
+    const size_t w_base = weight_offset / sizeof(bf16);
+
+    seq->clear_cmds();
+    for (uint32_t kc = 0; kc < k_chunks; ++kc) {
+        const uint32_t x_off = kc * Q4K_M1_X_BF16;
+        const size_t w_kc = w_base + (size_t)kc * W_CHUNK;
+        const bool is_last_kc = (kc + 1 == k_chunks);
+
+        seq->npu_dma_memcpy_nd(
+            sizeof(bf16), x_arg_id, MM2S, IT[0], npu_bd_id(bd_0), it_channel_0,
+            {0, 0, 0, x_off},
+            {1, 1, 1, Q4K_M1_X_BF16},
+            {0, 0, 0, 1},
+            X_PKT_ID, 0, false, aggressive_cache
+        );
+        for (int r = 0; r < rounds; ++r) {
+            const int bd_offset = r * 3;
+            const npu_bd_id bd_y  = npu_bd_id(bd_1 + bd_offset);
+            const npu_bd_id bd_wa = npu_bd_id(bd_2 + bd_offset);
+            const npu_bd_id bd_wb = npu_bd_id(bd_3 + bd_offset);
+            for (size_t col = 0; col < 8; ++col) {
+                const size_t w_col_off = w_kc + (size_t)r * W_PER_ROUND + col * W_PER_COL;
+                if (is_last_kc) {
+                    const uint32_t y_off = (uint32_t)r * M_PER_ROUND + (uint32_t)col * M_PER_COL;
+                    seq->npu_dma_memcpy_nd(
+                        sizeof(bf16), y_arg_id, S2MM, IT[col], bd_y, it_channel_0,
+                        {0, 0, 0, y_off},
+                        {1, 1, 1, M_PER_COL},
+                        {0, 0, 0, 1},
+                        NO_PKT, 0, true, aggressive_cache
+                    );
+                }
+                const bool tok_mm2s = (!is_last_kc && r == rounds - 1);
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), w_arg_id, MM2S, IT[col], bd_wa, it_channel_1,
+                    {0, 0, 0, (uint32_t)w_col_off},
+                    {1, 1, 1, (uint32_t)W_PER_STREAM},
+                    {0, 0, 0, 1},
+                    NO_PKT, 0, tok_mm2s, aggressive_cache
+                );
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), w_arg_id, MM2S, IT[col], bd_wb, it_channel_0,
+                    {0, 0, 0, (uint32_t)(w_col_off + W_PER_STREAM)},
+                    {1, 1, 1, (uint32_t)W_PER_STREAM},
+                    {0, 0, 0, 1},
+                    col == 0 ? W_PKT_ID : NO_PKT, 0, tok_mm2s, aggressive_cache
+                );
+            }
+        }
+        if (!is_last_kc) {
+            for (size_t col = 0; col < 8; ++col) {
+                seq->npu_dma_wait(IT[col], MM2S, it_channel_0);
+                seq->npu_dma_wait(IT[col], MM2S, it_channel_1);
+            }
+        } else {
+            for (size_t col = 0; col < 8; ++col) {
+                for (int i = 0; i < rounds; ++i) {
+                    seq->npu_dma_wait(IT[col], S2MM, it_channel_0);
+                }
+            }
+        }
+    }
     seq->cmds2seq();
 }
 
@@ -680,7 +846,7 @@ inline void linear_i8_avx512(const Int8Mat& m, const float* x, int L, float* y) 
             y[r + 1] = s1 * m.scale[r + 1];
             y[r + 2] = s2 * m.scale[r + 2];
             y[r + 3] = s3 * m.scale[r + 3];
-        }, R * C >= 2097152);
+        }, R * C >= 262144);
         for (int r = r4_end; r < R; ++r) {
             const int8_t* w = m.q.data() + (size_t)r * C;
             float s = 0.f;
@@ -1209,6 +1375,100 @@ inline void unpack_gdp_output(
             cur += (size_t)GDP_STATE_OUT_BLKS * 2u * GDP_OUT_BLK_BYTES;
         }
     }, do_par);
+}
+
+// ---- Dory 2.0 NPU FlashAttention Prefill (dory2_attn_pf.xclbin) ----
+// Exact geometry: DH=128, GQA 1:3 (24Q / 8KV), causal NoPE, L_begin/L_end multiple of 128.
+// Argument order: o=0, q=1, kv=2.  kv slabs: [k_03][k_47][v_03][v_47], each [MAX_L_KV][512] bf16.
+inline void gen_dory2_attn_pf_seq(npu_sequence* seq, uint32_t L_begin, uint32_t L_end, uint32_t MAX_L_KV) {
+    static constexpr uint32_t l_begin_addr = 15360u;
+    static constexpr uint32_t l_end_addr   = 25088u;
+    static constexpr uint32_t window_addr  = 36992u;
+    static constexpr uint32_t lc = 16u;
+    static constexpr uint32_t DH = 128u;
+    static constexpr uint32_t HEADS = 24u;
+    static constexpr uint32_t KV_HALF_HEADS = 4u;
+    static constexpr uint32_t DATA_PER_ROUND = lc * 8u;  // 128
+    static constexpr npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+
+    assert(L_begin % DATA_PER_ROUND == 0u);
+    assert(L_end % DATA_PER_ROUND == 0u);
+    assert(L_end > L_begin);
+    const uint32_t kv_half_size = MAX_L_KV * (2u * KV_HALF_HEADS * DH);  // MAX_L_KV * 1024 bf16
+    const uint32_t slab_stride  = MAX_L_KV * (KV_HALF_HEADS * DH);       // MAX_L_KV * 512 bf16
+    const uint32_t window_size  = L_end;
+    const uint32_t down_rounds  = (L_end - L_begin) / DATA_PER_ROUND;
+
+    seq->clear_cmds();
+    for (int row = 2; row < 6; ++row) {
+        for (int col = 0; col < 8; ++col) {
+            const npu_tiles tile = get_tile(row, col);
+            seq->rtp_write(tile, l_begin_addr, L_begin);
+            seq->rtp_write(tile, l_end_addr, L_end);
+            seq->rtp_write(tile, window_addr, window_size);
+        }
+    }
+    for (uint32_t head = 0; head < HEADS / 4u; ++head) {
+        for (uint32_t round = 0; round < down_rounds; ++round) {
+            const uint32_t Lq_current = L_begin + round * DATA_PER_ROUND;
+            const uint32_t kv_begin   = 0u;
+            const uint32_t kv_length  = Lq_current + DATA_PER_ROUND;
+            const int bd_offset = (int)((round % 2u) * 8u);
+
+            // CUs 0, 1, 2 -> Q heads head*3 + cu, shared KV head = head
+            for (uint32_t cu = 0; cu < 3u; ++cu) {
+                const uint32_t head_offset = head * 3u + cu;
+                for (uint32_t col = 0; col < 2u; ++col) {
+                    const uint32_t y_off = head_offset * DH + round * DATA_PER_ROUND * DH * HEADS + col * lc * 4u * DH * HEADS;
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
+                        {0, 0, 0, y_off}, {1, 1, 4u * lc, DH}, {0, 0, DH * HEADS, 1}, -1, 0, true);
+                }
+                const uint32_t q_off = head_offset * DH + round * DATA_PER_ROUND * DH * HEADS;
+                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
+                    {0, 0, 0, q_off}, {1, 1, lc * 4u, DH}, {0, 0, DH * HEADS, 1}, -1, 0, false);
+                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
+                    {0, 0, 0, q_off + lc * 4u * DH * HEADS}, {1, 1, lc * 4u, DH}, {0, 0, DH * HEADS, 1}, -1, 0, false);
+            }
+            const uint32_t kv_chunk_0 = head / KV_HALF_HEADS;
+            const uint32_t kv_head_0  = head % KV_HALF_HEADS;
+            const uint32_t k_off_0 = kv_chunk_0 * slab_stride + kv_head_0 * DH + kv_begin * DH * KV_HALF_HEADS;
+            const uint32_t v_off_0 = k_off_0 + kv_half_size;
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[0][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
+                {0, 0, 0, k_off_0}, {1, kv_length / 128u, 128u, DH}, {0, 128u * DH * KV_HALF_HEADS, DH * KV_HALF_HEADS, 1}, -1, 0, false);
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[0][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
+                {0, 0, 0, v_off_0}, {1, kv_length / 128u, 128u, DH}, {0, 128u * DH * KV_HALF_HEADS, DH * KV_HALF_HEADS, 1}, -1, 0, false);
+
+            // CU 3 -> Q head head + 18, KV head 6 (head=0..2) or 7 (head=3..5) in chunk 1
+            const uint32_t head_offset_3 = head + 18u;
+            for (uint32_t col = 0; col < 2u; ++col) {
+                const uint32_t y_off = head_offset_3 * DH + round * DATA_PER_ROUND * DH * HEADS + col * lc * 4u * DH * HEADS;
+                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[3][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
+                    {0, 0, 0, y_off}, {1, 1, 4u * lc, DH}, {0, 0, DH * HEADS, 1}, -1, 0, true);
+            }
+            const uint32_t q_off_3 = head_offset_3 * DH + round * DATA_PER_ROUND * DH * HEADS;
+            seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[3][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
+                {0, 0, 0, q_off_3}, {1, 1, lc * 4u, DH}, {0, 0, DH * HEADS, 1}, -1, 0, false);
+            seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[3][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
+                {0, 0, 0, q_off_3 + lc * 4u * DH * HEADS}, {1, 1, lc * 4u, DH}, {0, 0, DH * HEADS, 1}, -1, 0, false);
+            const uint32_t kv_head_3 = (head / 3u + 6u) % KV_HALF_HEADS;
+            const uint32_t k_off_3 = slab_stride + kv_head_3 * DH + kv_begin * DH * KV_HALF_HEADS;
+            const uint32_t v_off_3 = k_off_3 + kv_half_size;
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[3][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
+                {0, 0, 0, k_off_3}, {1, kv_length / 128u, 128u, DH}, {0, 128u * DH * KV_HALF_HEADS, DH * KV_HALF_HEADS, 1}, -1, 0, false);
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[3][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
+                {0, 0, 0, v_off_3}, {1, kv_length / 128u, 128u, DH}, {0, 128u * DH * KV_HALF_HEADS, DH * KV_HALF_HEADS, 1}, -1, 0, false);
+
+            if (round > 0u) {
+                for (int cu = 0; cu < 4; ++cu)
+                    for (int col = 0; col < 2; ++col)
+                        seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+            }
+        }
+        for (int cu = 0; cu < 4; ++cu)
+            for (int col = 0; col < 2; ++col)
+                seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+    }
+    seq->cmds2seq();
 }
 
 }  // namespace dory2_q4k
