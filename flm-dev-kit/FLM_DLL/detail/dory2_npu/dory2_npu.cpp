@@ -119,6 +119,7 @@ struct dory2_npu::Impl {
     int prefill_loops = 0;       // DORY2_PREFILL_LOOPS: 0 = exact K (default, required for exact multi-token recall/tool-calling), 1..K-1 = experimental fast prefix + K tail
     int prefill_loops_tail = 1;  // DORY2_PREFILL_TAIL: final tokens refined at full K
     int prefill_loops_min_L = 32; // DORY2_PREFILL_LOOPS_MIN_L: short prompts stay exact K
+    int prefill_chunk = 512;      // DORY2_PREFILL_CHUNK: max tokens per forward_batch_ex chunk (caps scratch RAM)
     bool use_npu_gdp = false;
     bool use_npu_gdp_multi = false;
     int gdp_min_L = 32;
@@ -407,11 +408,22 @@ struct dory2_npu::Impl {
         c.cap = new_cap;
         c.init = true;
     }
+    static void trim_kv_if_huge(std::vector<KV>& kvs, int keep_cap = 8192) {
+        for (auto& c : kvs) {
+            if (c.cap > keep_cap) {
+                std::vector<uint16_t>().swap(c.k);
+                std::vector<uint16_t>().swap(c.v);
+                c.cap = 0;
+                c.init = false;
+            }
+        }
+    }
     static void clear_slot_ctx(SlotCtx& sc) {
         sc.ctx = 0;
         sc.recent_tokens.clear();
         sc.k1_ema = 0.78f;
         sc.k1_cooldown = 0;
+        trim_kv_if_huge(sc.kv);
         for (auto& p : sc.gst) {
             for (auto& st : p.second) {
                 std::fill(st->S.begin(), st->S.end(), 0.f);
@@ -1282,86 +1294,141 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
             dory2_mm::f32_to_bf16_fast(vsrc, cv16 + dst_off, KDIM);
         }
         constexpr int rep = N_HEAD / N_HEAD_KV;
+        static_assert(rep == 3, "attn_batch GQA group-shared kernel expects rep == 3");
         const float sc = 1.f / std::sqrt((float)HEAD_DIM);
+        const size_t stride = (size_t)(start_pos + L);
         s_att.resize((size_t)L * QDIM);
-        dory2_pool::parallel_for(N_HEAD, [&](int h) {
-            const int hk = h / rep;
-            std::vector<float> scores((size_t)(start_pos + L));
+        dory2_pool::parallel_for(N_HEAD_KV, [&](int hk) {
+            const int h_base = hk * rep;
+            std::vector<float> scores((size_t)rep * stride);
+            float* s0 = scores.data();
+            float* s1 = s0 + stride;
+            float* s2 = s1 + stride;
             for (int t = 0; t < L; ++t) {
                 const int end_u = start_pos + t;
-                const float* qh = s_qkv.data() + (size_t)t * QKV_DIM + (size_t)h * HEAD_DIM;
-                float mx = -1e30f;
+                const float* qrow = s_qkv.data() + (size_t)t * QKV_DIM + (size_t)h_base * HEAD_DIM;
+                const float* qh0 = qrow;
+                const float* qh1 = qrow + HEAD_DIM;
+                const float* qh2 = qrow + 2 * HEAD_DIM;
+                float mx0 = -1e30f, mx1 = -1e30f, mx2 = -1e30f;
 #if defined(__AVX512F__)
-                const __m512 q0 = _mm512_loadu_ps(qh + 0);
-                const __m512 q1 = _mm512_loadu_ps(qh + 16);
-                const __m512 q2 = _mm512_loadu_ps(qh + 32);
-                const __m512 q3 = _mm512_loadu_ps(qh + 48);
-                const __m512 q4 = _mm512_loadu_ps(qh + 64);
-                const __m512 q5 = _mm512_loadu_ps(qh + 80);
-                const __m512 q6 = _mm512_loadu_ps(qh + 96);
-                const __m512 q7 = _mm512_loadu_ps(qh + 112);
+                const __m512 q0_0 = _mm512_loadu_ps(qh0 + 0),  q0_1 = _mm512_loadu_ps(qh0 + 16);
+                const __m512 q0_2 = _mm512_loadu_ps(qh0 + 32), q0_3 = _mm512_loadu_ps(qh0 + 48);
+                const __m512 q0_4 = _mm512_loadu_ps(qh0 + 64), q0_5 = _mm512_loadu_ps(qh0 + 80);
+                const __m512 q0_6 = _mm512_loadu_ps(qh0 + 96), q0_7 = _mm512_loadu_ps(qh0 + 112);
+
+                const __m512 q1_0 = _mm512_loadu_ps(qh1 + 0),  q1_1 = _mm512_loadu_ps(qh1 + 16);
+                const __m512 q1_2 = _mm512_loadu_ps(qh1 + 32), q1_3 = _mm512_loadu_ps(qh1 + 48);
+                const __m512 q1_4 = _mm512_loadu_ps(qh1 + 64), q1_5 = _mm512_loadu_ps(qh1 + 80);
+                const __m512 q1_6 = _mm512_loadu_ps(qh1 + 96), q1_7 = _mm512_loadu_ps(qh1 + 112);
+
+                const __m512 q2_0 = _mm512_loadu_ps(qh2 + 0),  q2_1 = _mm512_loadu_ps(qh2 + 16);
+                const __m512 q2_2 = _mm512_loadu_ps(qh2 + 32), q2_3 = _mm512_loadu_ps(qh2 + 48);
+                const __m512 q2_4 = _mm512_loadu_ps(qh2 + 64), q2_5 = _mm512_loadu_ps(qh2 + 80);
+                const __m512 q2_6 = _mm512_loadu_ps(qh2 + 96), q2_7 = _mm512_loadu_ps(qh2 + 112);
+
                 for (int u = 0; u <= end_u; ++u) {
                     const uint16_t* ku = ck16 + (size_t)u * KDIM + (size_t)hk * HEAD_DIM;
-                    __m512 acc = _mm512_mul_ps(q0, load_bf16_16(ku + 0));
-                    acc = _mm512_fmadd_ps(q1, load_bf16_16(ku + 16), acc);
-                    acc = _mm512_fmadd_ps(q2, load_bf16_16(ku + 32), acc);
-                    acc = _mm512_fmadd_ps(q3, load_bf16_16(ku + 48), acc);
-                    acc = _mm512_fmadd_ps(q4, load_bf16_16(ku + 64), acc);
-                    acc = _mm512_fmadd_ps(q5, load_bf16_16(ku + 80), acc);
-                    acc = _mm512_fmadd_ps(q6, load_bf16_16(ku + 96), acc);
-                    acc = _mm512_fmadd_ps(q7, load_bf16_16(ku + 112), acc);
-                    const float d = _mm512_reduce_add_ps(acc) * sc;
-                    scores[u] = d;
-                    if (d > mx) mx = d;
+                    const __m512 k0 = load_bf16_16(ku + 0);
+                    const __m512 k1 = load_bf16_16(ku + 16);
+                    const __m512 k2 = load_bf16_16(ku + 32);
+                    const __m512 k3 = load_bf16_16(ku + 48);
+                    __m512 a0 = _mm512_mul_ps(q0_0, k0);
+                    __m512 a1 = _mm512_mul_ps(q1_0, k0);
+                    __m512 a2 = _mm512_mul_ps(q2_0, k0);
+                    a0 = _mm512_fmadd_ps(q0_1, k1, a0); a1 = _mm512_fmadd_ps(q1_1, k1, a1); a2 = _mm512_fmadd_ps(q2_1, k1, a2);
+                    a0 = _mm512_fmadd_ps(q0_2, k2, a0); a1 = _mm512_fmadd_ps(q1_2, k2, a1); a2 = _mm512_fmadd_ps(q2_2, k2, a2);
+                    a0 = _mm512_fmadd_ps(q0_3, k3, a0); a1 = _mm512_fmadd_ps(q1_3, k3, a1); a2 = _mm512_fmadd_ps(q2_3, k3, a2);
+                    const __m512 k4 = load_bf16_16(ku + 64);
+                    const __m512 k5 = load_bf16_16(ku + 80);
+                    const __m512 k6 = load_bf16_16(ku + 96);
+                    const __m512 k7 = load_bf16_16(ku + 112);
+                    a0 = _mm512_fmadd_ps(q0_4, k4, a0); a1 = _mm512_fmadd_ps(q1_4, k4, a1); a2 = _mm512_fmadd_ps(q2_4, k4, a2);
+                    a0 = _mm512_fmadd_ps(q0_5, k5, a0); a1 = _mm512_fmadd_ps(q1_5, k5, a1); a2 = _mm512_fmadd_ps(q2_5, k5, a2);
+                    a0 = _mm512_fmadd_ps(q0_6, k6, a0); a1 = _mm512_fmadd_ps(q1_6, k6, a1); a2 = _mm512_fmadd_ps(q2_6, k6, a2);
+                    a0 = _mm512_fmadd_ps(q0_7, k7, a0); a1 = _mm512_fmadd_ps(q1_7, k7, a1); a2 = _mm512_fmadd_ps(q2_7, k7, a2);
+                    const float d0 = _mm512_reduce_add_ps(a0) * sc;
+                    const float d1 = _mm512_reduce_add_ps(a1) * sc;
+                    const float d2 = _mm512_reduce_add_ps(a2) * sc;
+                    s0[u] = d0; if (d0 > mx0) mx0 = d0;
+                    s1[u] = d1; if (d1 > mx1) mx1 = d1;
+                    s2[u] = d2; if (d2 > mx2) mx2 = d2;
                 }
 #else
                 for (int u = 0; u <= end_u; ++u) {
                     const uint16_t* ku = ck16 + (size_t)u * KDIM + (size_t)hk * HEAD_DIM;
-                    float d = 0.f;
-                    for (int z = 0; z < HEAD_DIM; ++z) d += qh[z] * bf16f(ku[z]);
-                    d *= sc;
-                    scores[u] = d;
-                    if (d > mx) mx = d;
+                    float d0 = 0.f, d1 = 0.f, d2 = 0.f;
+                    for (int z = 0; z < HEAD_DIM; ++z) {
+                        const float kz = bf16f(ku[z]);
+                        d0 += qh0[z] * kz;
+                        d1 += qh1[z] * kz;
+                        d2 += qh2[z] * kz;
+                    }
+                    d0 *= sc; d1 *= sc; d2 *= sc;
+                    s0[u] = d0; if (d0 > mx0) mx0 = d0;
+                    s1[u] = d1; if (d1 > mx1) mx1 = d1;
+                    s2[u] = d2; if (d2 > mx2) mx2 = d2;
                 }
 #endif
-                float sum = 0.f;
+                float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
                 for (int u = 0; u <= end_u; ++u) {
-                    scores[u] = std::exp(scores[u] - mx);
-                    sum += scores[u];
+                    const float e0 = std::exp(s0[u] - mx0); s0[u] = e0; sum0 += e0;
+                    const float e1 = std::exp(s1[u] - mx1); s1[u] = e1; sum1 += e1;
+                    const float e2 = std::exp(s2[u] - mx2); s2[u] = e2; sum2 += e2;
                 }
-                const float inv_sum = 1.f / sum;
-                float* oh = s_att.data() + (size_t)t * QDIM + (size_t)h * HEAD_DIM;
+                const float inv0 = 1.f / sum0, inv1 = 1.f / sum1, inv2 = 1.f / sum2;
+                float* orow = s_att.data() + (size_t)t * QDIM + (size_t)h_base * HEAD_DIM;
+                float* oh0 = orow;
+                float* oh1 = orow + HEAD_DIM;
+                float* oh2 = orow + 2 * HEAD_DIM;
 #if defined(__AVX512F__)
-                __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
-                __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
-                __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps();
-                __m512 o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+                __m512 o0_0 = _mm512_setzero_ps(), o0_1 = _mm512_setzero_ps(), o0_2 = _mm512_setzero_ps(), o0_3 = _mm512_setzero_ps();
+                __m512 o0_4 = _mm512_setzero_ps(), o0_5 = _mm512_setzero_ps(), o0_6 = _mm512_setzero_ps(), o0_7 = _mm512_setzero_ps();
+                __m512 o1_0 = _mm512_setzero_ps(), o1_1 = _mm512_setzero_ps(), o1_2 = _mm512_setzero_ps(), o1_3 = _mm512_setzero_ps();
+                __m512 o1_4 = _mm512_setzero_ps(), o1_5 = _mm512_setzero_ps(), o1_6 = _mm512_setzero_ps(), o1_7 = _mm512_setzero_ps();
+                __m512 o2_0 = _mm512_setzero_ps(), o2_1 = _mm512_setzero_ps(), o2_2 = _mm512_setzero_ps(), o2_3 = _mm512_setzero_ps();
+                __m512 o2_4 = _mm512_setzero_ps(), o2_5 = _mm512_setzero_ps(), o2_6 = _mm512_setzero_ps(), o2_7 = _mm512_setzero_ps();
                 for (int u = 0; u <= end_u; ++u) {
-                    const __m512 wu = _mm512_set1_ps(scores[u] * inv_sum);
+                    const __m512 w0 = _mm512_set1_ps(s0[u] * inv0);
+                    const __m512 w1 = _mm512_set1_ps(s1[u] * inv1);
+                    const __m512 w2 = _mm512_set1_ps(s2[u] * inv2);
                     const uint16_t* vu = cv16 + (size_t)u * KDIM + (size_t)hk * HEAD_DIM;
-                    o0 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 0), o0);
-                    o1 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 16), o1);
-                    o2 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 32), o2);
-                    o3 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 48), o3);
-                    o4 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 64), o4);
-                    o5 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 80), o5);
-                    o6 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 96), o6);
-                    o7 = _mm512_fmadd_ps(wu, load_bf16_16(vu + 112), o7);
+                    __m512 v = load_bf16_16(vu + 0);
+                    o0_0 = _mm512_fmadd_ps(w0, v, o0_0); o1_0 = _mm512_fmadd_ps(w1, v, o1_0); o2_0 = _mm512_fmadd_ps(w2, v, o2_0);
+                    v = load_bf16_16(vu + 16);
+                    o0_1 = _mm512_fmadd_ps(w0, v, o0_1); o1_1 = _mm512_fmadd_ps(w1, v, o1_1); o2_1 = _mm512_fmadd_ps(w2, v, o2_1);
+                    v = load_bf16_16(vu + 32);
+                    o0_2 = _mm512_fmadd_ps(w0, v, o0_2); o1_2 = _mm512_fmadd_ps(w1, v, o1_2); o2_2 = _mm512_fmadd_ps(w2, v, o2_2);
+                    v = load_bf16_16(vu + 48);
+                    o0_3 = _mm512_fmadd_ps(w0, v, o0_3); o1_3 = _mm512_fmadd_ps(w1, v, o1_3); o2_3 = _mm512_fmadd_ps(w2, v, o2_3);
+                    v = load_bf16_16(vu + 64);
+                    o0_4 = _mm512_fmadd_ps(w0, v, o0_4); o1_4 = _mm512_fmadd_ps(w1, v, o1_4); o2_4 = _mm512_fmadd_ps(w2, v, o2_4);
+                    v = load_bf16_16(vu + 80);
+                    o0_5 = _mm512_fmadd_ps(w0, v, o0_5); o1_5 = _mm512_fmadd_ps(w1, v, o1_5); o2_5 = _mm512_fmadd_ps(w2, v, o2_5);
+                    v = load_bf16_16(vu + 96);
+                    o0_6 = _mm512_fmadd_ps(w0, v, o0_6); o1_6 = _mm512_fmadd_ps(w1, v, o1_6); o2_6 = _mm512_fmadd_ps(w2, v, o2_6);
+                    v = load_bf16_16(vu + 112);
+                    o0_7 = _mm512_fmadd_ps(w0, v, o0_7); o1_7 = _mm512_fmadd_ps(w1, v, o1_7); o2_7 = _mm512_fmadd_ps(w2, v, o2_7);
                 }
-                _mm512_storeu_ps(oh + 0, o0);
-                _mm512_storeu_ps(oh + 16, o1);
-                _mm512_storeu_ps(oh + 32, o2);
-                _mm512_storeu_ps(oh + 48, o3);
-                _mm512_storeu_ps(oh + 64, o4);
-                _mm512_storeu_ps(oh + 80, o5);
-                _mm512_storeu_ps(oh + 96, o6);
-                _mm512_storeu_ps(oh + 112, o7);
+                _mm512_storeu_ps(oh0 + 0, o0_0);  _mm512_storeu_ps(oh0 + 16, o0_1);  _mm512_storeu_ps(oh0 + 32, o0_2);  _mm512_storeu_ps(oh0 + 48, o0_3);
+                _mm512_storeu_ps(oh0 + 64, o0_4); _mm512_storeu_ps(oh0 + 80, o0_5);  _mm512_storeu_ps(oh0 + 96, o0_6);  _mm512_storeu_ps(oh0 + 112, o0_7);
+                _mm512_storeu_ps(oh1 + 0, o1_0);  _mm512_storeu_ps(oh1 + 16, o1_1);  _mm512_storeu_ps(oh1 + 32, o1_2);  _mm512_storeu_ps(oh1 + 48, o1_3);
+                _mm512_storeu_ps(oh1 + 64, o1_4); _mm512_storeu_ps(oh1 + 80, o1_5);  _mm512_storeu_ps(oh1 + 96, o1_6);  _mm512_storeu_ps(oh1 + 112, o1_7);
+                _mm512_storeu_ps(oh2 + 0, o2_0);  _mm512_storeu_ps(oh2 + 16, o2_1);  _mm512_storeu_ps(oh2 + 32, o2_2);  _mm512_storeu_ps(oh2 + 48, o2_3);
+                _mm512_storeu_ps(oh2 + 64, o2_4); _mm512_storeu_ps(oh2 + 80, o2_5);  _mm512_storeu_ps(oh2 + 96, o2_6);  _mm512_storeu_ps(oh2 + 112, o2_7);
 #else
-                std::memset(oh, 0, sizeof(float) * HEAD_DIM);
+                std::memset(oh0, 0, sizeof(float) * HEAD_DIM);
+                std::memset(oh1, 0, sizeof(float) * HEAD_DIM);
+                std::memset(oh2, 0, sizeof(float) * HEAD_DIM);
                 for (int u = 0; u <= end_u; ++u) {
                     const uint16_t* vu = cv16 + (size_t)u * KDIM + (size_t)hk * HEAD_DIM;
-                    const float wu = scores[u] * inv_sum;
-                    for (int z = 0; z < HEAD_DIM; ++z) oh[z] += wu * bf16f(vu[z]);
+                    const float w0 = s0[u] * inv0, w1 = s1[u] * inv1, w2 = s2[u] * inv2;
+                    for (int z = 0; z < HEAD_DIM; ++z) {
+                        const float vz = bf16f(vu[z]);
+                        oh0[z] += w0 * vz;
+                        oh1[z] += w1 * vz;
+                        oh2[z] += w2 * vz;
+                    }
                 }
 #endif
             }
@@ -1867,13 +1934,38 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
             const auto t0_pf = std::chrono::steady_clock::now();
             if (profile_level > 0) reset_prof();
             const int L_pre = L - prefill_loops_tail;
-            forward_batch_ex(ids, L_pre, K, false, false, /*skip_lmhead=*/true, /*allow_fast_pf=*/true, /*emit_prof=*/false);
+            for (int off = 0; off < L_pre; off += prefill_chunk) {
+                const int cl = std::min(prefill_chunk, L_pre - off);
+                forward_batch_ex(ids + off, cl, K, false, false, /*skip_lmhead=*/true, /*allow_fast_pf=*/true, /*emit_prof=*/false);
+            }
             forward_batch_ex(ids + L_pre, prefill_loops_tail, K, false, false, /*skip_lmhead=*/false, /*allow_fast_pf=*/false, /*emit_prof=*/false);
             if (profile_level > 0) {
                 const double total_ms = ms_between(t0_pf, std::chrono::steady_clock::now());
                 std::fprintf(stderr,
-                    "[dory2-prof] prefill L=%d (fast_pf k=%d pre=%d+tail=%d) total=%.1f ms (%.2f tok/s) | npu_mm=%.1f pack=%.1f cpu_mm=%.1f gdp=%.1f attn=%.1f cond=%.1f seam=%.1f act=%.1f lmhead=%.1f\n",
-                    L, prefill_loops, L_pre, prefill_loops_tail,
+                    "[dory2-prof] prefill L=%d (fast_pf k=%d pre=%d+tail=%d chunk=%d) total=%.1f ms (%.2f tok/s) | npu_mm=%.1f pack=%.1f cpu_mm=%.1f gdp=%.1f attn=%.1f cond=%.1f seam=%.1f act=%.1f lmhead=%.1f\n",
+                    L, prefill_loops, L_pre, prefill_loops_tail, prefill_chunk,
+                    total_ms, (double)L / (total_ms * 1e-3),
+                    prof_mm_npu_ms, prof_mm_pack_ms, prof_mm_cpu_ms,
+                    prof_gdp_ms, prof_attn_ms, prof_cond_ms, prof_seam_ms, prof_act_ms, prof_lmhead_ms);
+                prof_dec_toks = 0;
+                prof_dec_total_ms = 0.0;
+                reset_prof();
+            }
+        } else if (L > prefill_chunk) {
+            const auto t0_pf = std::chrono::steady_clock::now();
+            if (profile_level > 0) reset_prof();
+            int nchunks = 0;
+            for (int off = 0; off < L; off += prefill_chunk) {
+                const int cl = std::min(prefill_chunk, L - off);
+                const bool is_last = (off + cl == L);
+                forward_batch_ex(ids + off, cl, K, false, false, /*skip_lmhead=*/!is_last, /*allow_fast_pf=*/false, /*emit_prof=*/false);
+                ++nchunks;
+            }
+            if (profile_level > 0) {
+                const double total_ms = ms_between(t0_pf, std::chrono::steady_clock::now());
+                std::fprintf(stderr,
+                    "[dory2-prof] prefill L=%d (chunks=%d chunk=%d) total=%.1f ms (%.2f tok/s) | npu_mm=%.1f pack=%.1f cpu_mm=%.1f gdp=%.1f attn=%.1f cond=%.1f seam=%.1f act=%.1f lmhead=%.1f\n",
+                    L, nchunks, prefill_chunk,
                     total_ms, (double)L / (total_ms * 1e-3),
                     prof_mm_npu_ms, prof_mm_pack_ms, prof_mm_cpu_ms,
                     prof_gdp_ms, prof_attn_ms, prof_cond_ms, prof_seam_ms, prof_act_ms, prof_lmhead_ms);
@@ -2655,7 +2747,8 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
         k1_ema = 0.78f;
         k1_cooldown = 0;
         spec_cycles = spec_accepted_total = spec_drafted_total = spec_ngram_hits = spec_k1_hits = 0;
-        // Keep KV buffers allocated across requests (eliminates ~1.92 GB page-fault reallocation).
+        // Keep small KV buffers (<= 8192) allocated across requests; release huge slots to OS.
+        trim_kv_if_huge(kv);
         for (auto& p : gst) {
             for (auto& s : p.second) {
                 std::fill(s->S.begin(), s->S.end(), 0.f);
@@ -2795,6 +2888,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 else prefill_loops = std::clamp(prefill_loops, 1, K);
                 prefill_loops_tail = std::clamp(env_int("DORY2_PREFILL_TAIL", 1), 1, 16);
                 prefill_loops_min_L = std::max(2, env_int("DORY2_PREFILL_LOOPS_MIN_L", 32));
+                prefill_chunk = std::clamp(env_int("DORY2_PREFILL_CHUNK", 512), 32, 4096);
                 max_batch_slots = std::clamp(env_int("DORY2_BATCH", MAX_BATCH_SLOTS), 1, MAX_BATCH_SLOTS);
                 if (use_npu_pf_q4k) {
                     std::fprintf(stderr, "[dory2-npu] registering %s (wide Q4_K GEMM M=64..512, min_L=%d)\n",
