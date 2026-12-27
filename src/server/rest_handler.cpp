@@ -54,6 +54,8 @@
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
 #include "AutoModel/modeling_minicpm_v_q80.hpp"
 #include "AutoModel/minicpm_v_q80_batch.hpp"
+#include "AutoModel/modeling_dory2.hpp"
+#include "AutoModel/dory2_batch.hpp"
 #ifndef FLM_NO_AUDIO
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #endif
@@ -2601,8 +2603,15 @@ int RestHandler::minicpm_v_batch_slots() {
     return minicpm_v_q80_batch::requested_slots();
 }
 
+int RestHandler::dory2_batch_slots() {
+    return dory2_batch::requested_slots();
+}
+
 std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& request) {
-    if (minicpm_v_batch_slots() < 2 || !request.is_object()) return std::nullopt;
+    const int mcpm_slots = minicpm_v_batch_slots();
+    const int d2_slots = dory2_batch_slots();
+    if (mcpm_slots < 2 && d2_slots < 2) return std::nullopt;
+    if (!request.is_object()) return std::nullopt;
     const auto model = request.find("model");
     if (model == request.end() || !model->is_string() || *model == "model-faker") return std::nullopt;
     // what the batch path does not do: such a request takes an exclusive turn, as today
@@ -2623,8 +2632,8 @@ std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& r
     // as warm_chat_target: the coordinator excludes publication/eviction while classifying
     for (const auto& record : chat_models) {
         if (!record || record->tag != tag || record->parallel_target != Target::npu) continue;
-        if (dynamic_cast<MiniCPM_V_Q80*>(record->engine.get()) == nullptr) continue;
-        return Target::npu;
+        if (mcpm_slots >= 2 && dynamic_cast<MiniCPM_V_Q80*>(record->engine.get()) != nullptr) return Target::npu;
+        if (d2_slots >= 2 && dynamic_cast<Dory2*>(record->engine.get()) != nullptr) return Target::npu;
     }
     return std::nullopt;
 }
@@ -4237,45 +4246,73 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             resolved_effort = effort;
         }
 
-        // FLM_MINICPM_V_BATCH: this request shares the model with other batched ones. Everything it does with the
+        // FLM_MINICPM_V_BATCH / DORY2_BATCH: this request shares the model with other batched ones. Everything it does with the
         // model up to handing its job over happens under the batch's host lock; the NPU thread does the rest.
         std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
+        std::shared_ptr<dory2_batch::batcher> d2_batch;
         std::unique_lock<std::mutex> batch_host_lock;
         std::shared_ptr<minicpm_v_q80_batch::job> batch_job;
+        std::shared_ptr<dory2_batch::job> d2_job;
         struct batch_job_wait {
             std::shared_ptr<minicpm_v_q80_batch::job>& job;
+            std::shared_ptr<dory2_batch::job>& d2;
             // the shared lease ends when this handler returns: never before the NPU thread is done with the job
             ~batch_job_wait() {
-                if (!job) return;
-                job->abandoned.store(true);
-                std::unique_lock<std::mutex> lock(job->mutex);
-                job->cv.wait(lock, [this] { return job->done; });
+                if (job) {
+                    job->abandoned.store(true);
+                    std::unique_lock<std::mutex> lock(job->mutex);
+                    job->cv.wait(lock, [this] { return job->done; });
+                }
+                if (d2) {
+                    d2->abandoned.store(true);
+                    std::unique_lock<std::mutex> lock(d2->mutex);
+                    d2->cv.wait(lock, [this] { return d2->done; });
+                }
             }
-        } batch_job_waiter{batch_job};
+        } batch_job_waiter{batch_job, d2_job};
         if (batched) {
-            auto* model_q80 = dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get());
-            if (model_q80 == nullptr) {
-                sink.on_error({500, "server_error", "The batch path needs the MiniCPM-V-4.7 Q8_0 model", "", std::nullopt});
+            if (auto* model_q80 = dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get())) {
+                {
+                    std::lock_guard lock(chat->batch_mutex);
+                    if (!chat->batch) {
+                        chat->batch = std::make_shared<minicpm_v_q80_batch::batcher>(
+                            *model_q80, minicpm_v_batch_slots(),
+                            [chat] { chat->prompt_cache.reset(); },
+                            [this, chat](bool cleared) {
+                                if (cleared && chat->engine) {
+                                    this->refresh_residency_stats(*chat, /*touch_activity=*/false);
+                                } else {
+                                    chat->hot_context_tokens.store(0, std::memory_order_release);
+                                    chat->can_spill.store(false, std::memory_order_release);
+                                }
+                            });
+                    }
+                    batch = chat->batch;
+                }
+                batch_host_lock = batch->lock_host();
+            } else if (auto* model_d2 = dynamic_cast<Dory2*>(auto_chat_engine.get())) {
+                {
+                    std::lock_guard lock(chat->batch_mutex);
+                    if (!chat->dory2_batch) {
+                        chat->dory2_batch = std::make_shared<dory2_batch::batcher>(
+                            *model_d2, dory2_batch_slots(),
+                            [chat] { chat->prompt_cache.reset(); },
+                            [this, chat](bool cleared) {
+                                if (cleared && chat->engine) {
+                                    this->refresh_residency_stats(*chat, /*touch_activity=*/false);
+                                } else {
+                                    chat->hot_context_tokens.store(0, std::memory_order_release);
+                                    chat->can_spill.store(false, std::memory_order_release);
+                                }
+                            });
+                    }
+                    d2_batch = chat->dory2_batch;
+                }
+                batch_host_lock = d2_batch->lock_host();
+            } else {
+                sink.on_error({500, "server_error", "The batch path needs MiniCPM-V-4.7 Q8_0 or Dory2.0-4B", "", std::nullopt});
                 return;
             }
-            {
-                std::lock_guard lock(chat->batch_mutex);
-                if (!chat->batch) {
-                    chat->batch = std::make_shared<minicpm_v_q80_batch::batcher>(
-                        *model_q80, minicpm_v_batch_slots(),
-                        [chat] { chat->prompt_cache.reset(); },
-                        [this, chat](bool cleared) {
-                            if (cleared && chat->engine) {
-                                this->refresh_residency_stats(*chat, /*touch_activity=*/false);
-                            } else {
-                                chat->hot_context_tokens.store(0, std::memory_order_release);
-                                chat->can_spill.store(false, std::memory_order_release);
-                            }
-                        });
-                }
-                batch = chat->batch;
-            }
-            batch_host_lock = batch->lock_host();
         }
         // the serial path's clears; a batched request never touches the engine, the NPU thread clears its slot
         auto drop_context = [&] {
@@ -4287,7 +4324,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             if (!batched) chat->prompt_cache.reset();
         };
         auto context_length = [&] {
-            if (batched) return batch_job ? batch_job->context_tokens : 0;
+            if (batched) {
+                if (batch_job) return batch_job->context_tokens;
+                if (d2_job) return d2_job->context_tokens;
+                return 0;
+            }
             return auto_chat_engine->get_current_context_length();
         };
 
@@ -4442,6 +4483,41 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             if (!batched) {
                 return auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
             }
+            if (d2_batch) {
+                auto job = std::make_shared<dory2_batch::job>();
+                {
+                    std::unique_lock<std::mutex> host = std::move(batch_host_lock);
+                    if (!static_cast<Dory2*>(auto_chat_engine.get())->batch_prepare(meta_info, uniformed_input, *job)) {
+                        return false;
+                    }
+                }
+                job->length_limit = length_limit;
+                dory2_batch::job* raw_job = job.get();
+                job->is_cancelled = [cancellation_token, raw_job] {
+                    return cancellation_token->cancelled() || raw_job->abandoned.load();
+                };
+                d2_job = job;
+                d2_batch->submit(job);
+                if (job->wait_admitted()) {
+                    std::lock_guard lock(job->mutex);
+                    meta_info.prefill_duration = job->prefill_ns;
+                    meta_info.cached_prompt_tokens = job->cached_prompt_tokens;
+                    if (job->prefix_cache.valid) meta_info.prefix_cache = job->prefix_cache;
+                    return true;
+                }
+                std::lock_guard lock(job->mutex);
+                if (job->reason == CANCEL_DETECTED) {
+                    meta_info.stop_reason = CANCEL_DETECTED;
+                    return false;
+                }
+                if (job->error_session_cleared) {
+                    throw ModelRequestError(job->error_code, true, job->error_message);
+                }
+                meta_info.stop_reason = ERROR_DETECTED;
+                meta_info.error_message = job->error_message;
+                meta_info.error_code = job->error_code;
+                return false;
+            }
             auto job = std::make_shared<minicpm_v_q80_batch::job>();
             {
                 std::unique_lock<std::mutex> host = std::move(batch_host_lock);
@@ -4476,6 +4552,26 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
         auto do_generate = [&](std::ostream& os) -> std::string {
             if (!batched) {
                 return auto_chat_engine->generate(meta_info, length_limit, os, [&] { return cancellation_token->cancelled(); });
+            }
+            if (d2_job) {
+                std::string result, text;
+                std::vector<int> ids;
+                while (d2_job->take(ids)) {
+                    for (int id : ids) {
+                        if (!d2_batch->text(id, text)) continue;
+                        os << text << std::flush;
+                        result += text;
+                    }
+                    ids.clear();
+                }
+                std::lock_guard lock(d2_job->mutex);
+                if (d2_job->error_code != 0) {
+                    throw ModelRequestError(d2_job->error_code, d2_job->error_session_cleared, d2_job->error_message);
+                }
+                meta_info.stop_reason = d2_job->reason;
+                meta_info.generated_tokens = d2_job->generated_tokens;
+                meta_info.decoding_duration = d2_job->decode_ns;
+                return result;
             }
             std::string result, text;
             std::vector<int> ids;

@@ -35,6 +35,19 @@ void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& m
 #endif
     }
 }
+
+void dory2_serve_defaults(const model_list& models, const std::string& model_tag) {
+    if (model_tag == "model-faker") return;
+    const nlohmann::json info = models.get_model_info(model_tag).second;
+    const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
+    if (family != "dory2") return;
+    if (std::getenv("DORY2_BATCH") != nullptr) return;
+#ifdef _WIN32
+    _putenv_s("DORY2_BATCH", "8");
+#else
+    setenv("DORY2_BATCH", "8", 0);
+#endif
+}
 }  // namespace
 
 ///@brief create lm server
@@ -46,12 +59,14 @@ void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& m
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
     minicpm_v_q80_serve_defaults(models, args.model_tag);
-    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
+    dory2_serve_defaults(models, args.model_tag);
+    const int batch_slots = std::max(RestHandler::minicpm_v_batch_slots(), RestHandler::dory2_batch_slots());
+    if (batch_slots >= 2 && !args.socket_given) {
         // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
-        const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
+        const size_t wanted = static_cast<size_t>(2 * batch_slots + 2) + args.max_npu_queue;
         if (args.max_socket_connections < wanted) {
             args.max_socket_connections = wanted;
-            header_print("FLM", "FLM_MINICPM_V_BATCH: up to " << wanted << " socket connections (--socket to change)");
+            header_print("FLM", "Batch mode: up to " << wanted << " socket connections (--socket to change)");
         }
     }
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
@@ -72,10 +87,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
     server->set_chat_classifier([rest_handler](const json& body, bool backend_field) {
         return rest_handler->warm_chat_target(body, backend_field);
     });
-    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
+    if (batch_slots >= 2) {
         // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
         server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
-                               static_cast<unsigned>(2 * slots + 2));
+                               static_cast<unsigned>(2 * batch_slots + 2));
     }
     if (args.auto_model) {
         server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,

@@ -28,9 +28,9 @@ public:
         if (!context.config) {
             throw std::runtime_error("flm backend needs an LM_Config");
         }
-        if (!context.npu) {
-            throw std::runtime_error("flm backend needs an NPU instance");
-        }
+        // Note: context.npu may be null for host-only engines (e.g. dory2 host path);
+        // those engines accept a null npu_xclbin_manager and must be registered with
+        // needs_npu_xclbin=false / needs_npu_device=false.
 
         // Scoped: the packed weights are copied into the engine, and the
         // several hundred MB they occupy are freed before load_model returns.

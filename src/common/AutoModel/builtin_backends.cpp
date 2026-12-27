@@ -19,6 +19,7 @@
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
 #include "models/flint/flm/aie2p/flint_npu.hpp"
+#include "models/dory2/flm/aie2p/dory2_npu.hpp"
 #include "models/muse_glimmer/flm/aie2p/muse_glimmer_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
@@ -143,6 +144,17 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
     RegisterFlm<flint_npu>(registry, "flint1.1");
+    {
+        // Dory 2.0: NPU path by default (xclbins under xclbins/Dory2.0-4B-NPU2);
+        // FLM_DORY2_HOST=1 selects the pure host engine (no NPU device/xclbin).
+        auto t = make_flm_traits();
+        if (getenv("FLM_DORY2_HOST")) {
+            t.needs_npu_xclbin = false;
+            t.needs_npu_device = false;
+        }
+        t.supports_preemption = false;
+        registry.register_backend("dory2", kFlmBackendId, flm_factory<dory2_npu>(), t);
+    }
     RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
     RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
