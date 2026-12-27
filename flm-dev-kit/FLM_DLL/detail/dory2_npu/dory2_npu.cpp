@@ -116,7 +116,7 @@ struct dory2_npu::Impl {
     bool use_npu_mvm8 = false;
     bool use_npu_pf_q4k = false;
     int prefill_q4k_min_L = 25;
-    int prefill_loops = 1;       // DORY2_PREFILL_LOOPS: 0 = exact K, 1..K-1 = fast prefix + K tail
+    int prefill_loops = 0;       // DORY2_PREFILL_LOOPS: 0 = exact K (default, required for exact multi-token recall/tool-calling), 1..K-1 = experimental fast prefix + K tail
     int prefill_loops_tail = 1;  // DORY2_PREFILL_TAIL: final tokens refined at full K
     int prefill_loops_min_L = 32; // DORY2_PREFILL_LOOPS_MIN_L: short prompts stay exact K
     bool use_npu_gdp = false;
@@ -2790,7 +2790,7 @@ dory2_pool::parallel_for(L_valid, [&](int r) {
                 use_npu_pf_q4k = use_npu_q4k && std::filesystem::is_regular_file(pf_q4k_path, ec) &&
                                  env_flag("DORY2_NPU_PREFILL_Q4K", true);
                 prefill_q4k_min_L = std::max(2, env_int("DORY2_PREFILL_MIN_L", 25));
-                prefill_loops = env_int("DORY2_PREFILL_LOOPS", 1);
+                prefill_loops = env_int("DORY2_PREFILL_LOOPS", 0);
                 if (prefill_loops <= 0) prefill_loops = 0;
                 else prefill_loops = std::clamp(prefill_loops, 1, K);
                 prefill_loops_tail = std::clamp(env_int("DORY2_PREFILL_TAIL", 1), 1, 16);
