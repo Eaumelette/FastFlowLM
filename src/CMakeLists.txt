@@ -660,6 +660,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     minicpm5_moe_npu
     flint_npu
     dory2_npu
+    nanbeige43_npu
     muse_glimmer_npu
     qwen4_moe_npu
     d1o_npu

@@ -48,6 +48,19 @@ void dory2_serve_defaults(const model_list& models, const std::string& model_tag
     setenv("DORY2_BATCH", "8", 0);
 #endif
 }
+
+void nb43_serve_defaults(const model_list& models, const std::string& model_tag) {
+    if (model_tag == "model-faker") return;
+    const nlohmann::json info = models.get_model_info(model_tag).second;
+    const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
+    if (family != "nanbeige43") return;
+    if (std::getenv("NB43_BATCH") != nullptr) return;
+#ifdef _WIN32
+    _putenv_s("NB43_BATCH", "8");
+#else
+    setenv("NB43_BATCH", "8", 0);
+#endif
+}
 }  // namespace
 
 ///@brief create lm server
@@ -60,7 +73,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                                             flm_rt::device* npu_device) {
     minicpm_v_q80_serve_defaults(models, args.model_tag);
     dory2_serve_defaults(models, args.model_tag);
-    const int batch_slots = std::max(RestHandler::minicpm_v_batch_slots(), RestHandler::dory2_batch_slots());
+    nb43_serve_defaults(models, args.model_tag);
+    const int batch_slots = std::max({RestHandler::minicpm_v_batch_slots(),
+                                      RestHandler::dory2_batch_slots(),
+                                      RestHandler::nb43_batch_slots()});
     if (batch_slots >= 2 && !args.socket_given) {
         // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
         const size_t wanted = static_cast<size_t>(2 * batch_slots + 2) + args.max_npu_queue;

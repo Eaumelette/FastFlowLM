@@ -20,6 +20,7 @@
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
 #include "models/flint/flm/aie2p/flint_npu.hpp"
 #include "models/dory2/flm/aie2p/dory2_npu.hpp"
+#include "models/nanbeige43/flm/aie2p/nanbeige43_npu.hpp"
 #include "models/muse_glimmer/flm/aie2p/muse_glimmer_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
@@ -154,6 +155,17 @@ void register_builtin_backends(BackendRegistry& registry) {
         }
         t.supports_preemption = false;
         registry.register_backend("dory2", kFlmBackendId, flm_factory<dory2_npu>(), t);
+    }
+    {
+        // Nanbeige4.3-3B: NPU path by default (xclbins under xclbins/Nanbeige4.3-3B-NPU2);
+        // FLM_NB43_HOST=1 selects the pure host engine (no NPU device/xclbin).
+        auto t = make_flm_traits();
+        if (getenv("FLM_NB43_HOST")) {
+            t.needs_npu_xclbin = false;
+            t.needs_npu_device = false;
+        }
+        t.supports_preemption = false;
+        registry.register_backend("nanbeige43", kFlmBackendId, flm_factory<nanbeige43_npu>(), t);
     }
     RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5");
     RegisterFlm<muse_glimmer_npu>(registry, "muse-glimmer1.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on

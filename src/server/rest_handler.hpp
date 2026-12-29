@@ -47,6 +47,7 @@ using json = nlohmann::ordered_json;
 struct CancellationToken;
 namespace minicpm_v_q80_batch { class batcher; }
 namespace dory2_batch { class batcher; }
+namespace nb43_batch { class batcher; }
 class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
@@ -168,6 +169,8 @@ public:
     static int minicpm_v_batch_slots();
     /// \brief DORY2_BATCH: slots asked for (>= 2 turns continuous batching on)
     static int dory2_batch_slots();
+    /// \brief NB43_BATCH: slots asked for (>= 2 turns continuous batching on)
+    static int nb43_batch_slots();
     /// \brief FLM_MINICPM_V_BATCH: the device a chat may share with other batched chats, or none (it then takes an
     ///        exclusive turn as today). Called under admission like warm_chat_target; inspects published records only.
     std::optional<Target> batch_lease_target(const json& request);
@@ -266,6 +269,7 @@ private:
         std::mutex batch_mutex;
         std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
         std::shared_ptr<dory2_batch::batcher> dory2_batch;
+        std::shared_ptr<nb43_batch::batcher> nb43_batch;
     };
     /// \param allow_pull false only for an auto-routed request, which also follows auto_eviction_policy_
     /// \param keep_peer fail instead of unloading the other device's model to make room (`flm serve A B`)
