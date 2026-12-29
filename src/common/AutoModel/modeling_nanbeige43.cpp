@@ -7,8 +7,11 @@
 #include "metrices.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -31,12 +34,13 @@ void Nanbeige43::load_model(std::string model_path, json model_info, int default
     this->_shared_setup_tokenizer(model_path);
     this->sampler.reset();
 
-    // Official generation_config.json: temperature 0.6, top_p 0.95, top_k 20
+    // Default greedy (temperature 0.0) for max DFlash2 acceptance & zero CPU sort overhead
+    // when clients (e.g. OpenCode) omit "temperature"; explicit temperature is still honored.
     sampler_config config;
     config.top_k = 20;
     config.top_p = 0.95f;
     config.min_p = 0.0f;
-    config.temperature = 0.6f;
+    config.temperature = 0.0f;
     config.rep_penalty = 1.0f;
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
@@ -637,6 +641,58 @@ void batcher::step(std::vector<std::shared_ptr<job>>& finished) {
                             int best = 0;
                             for (int i = 1; i < vocab; ++i) if (row[i] > row[best]) best = i;
                             return best;
+                        }
+                        if (!penalties && j.sampler.top_k > 1 && j.sampler.top_k <= 64) {
+                            const int K = std::min(j.sampler.top_k, vocab);
+                            std::array<float, 64> vals;
+                            std::array<int, 64> idxs;
+                            int filled = 0;
+                            int min_pos = 0;
+                            for (int i = 0; i < vocab; ++i) {
+                                const float v = row[i];
+                                if (filled < K) {
+                                    vals[filled] = v;
+                                    idxs[filled] = i;
+                                    if (v < vals[min_pos]) min_pos = filled;
+                                    ++filled;
+                                } else if (v > vals[min_pos]) {
+                                    vals[min_pos] = v;
+                                    idxs[min_pos] = i;
+                                    min_pos = 0;
+                                    for (int m = 1; m < K; ++m) if (vals[m] < vals[min_pos]) min_pos = m;
+                                }
+                            }
+                            std::array<int, 64> order;
+                            for (int m = 0; m < K; ++m) order[m] = m;
+                            std::sort(order.begin(), order.begin() + K, [&](int a, int b) { return vals[a] > vals[b]; });
+                            const float inv_t = 1.0f / std::max(j.sampler.temperature, 1e-6f);
+                            const float max_v = vals[order[0]];
+                            std::array<float, 64> probs;
+                            float sum = 0.0f;
+                            for (int m = 0; m < K; ++m) {
+                                const float p = std::exp((vals[order[m]] - max_v) * inv_t);
+                                probs[m] = p;
+                                sum += p;
+                            }
+                            const float top_p = j.sampler.top_p;
+                            int keep = K;
+                            if (top_p > 0.0f && top_p < 1.0f && sum > 0.0f) {
+                                float cum = 0.0f;
+                                for (int m = 0; m < K; ++m) {
+                                    cum += probs[m] / sum;
+                                    if (cum >= top_p) { keep = m + 1; break; }
+                                }
+                            }
+                            float keep_sum = 0.0f;
+                            for (int m = 0; m < keep; ++m) keep_sum += probs[m];
+                            thread_local std::mt19937 rng{std::random_device{}()};
+                            std::uniform_real_distribution<float> dist(0.0f, keep_sum);
+                            float r = dist(rng);
+                            for (int m = 0; m < keep; ++m) {
+                                r -= probs[m];
+                                if (r <= 0.0f) return idxs[order[m]];
+                            }
+                            return idxs[order[0]];
                         }
                         return j.sampler.sample(row, nullptr, nullptr);
                     });
